@@ -13,14 +13,14 @@ name = "OpenRescue"
 path = "src/main.rs"
 
 [build-dependencies]
-tauri-build = "2.8"
+tauri-build = { version = "2.8", features = [] }
 
 [dependencies]
 app-service = { path = "../../../crates/app-service" }
 rescue-core.workspace = true
 device-manager = { path = "../../../crates/device-manager" }
 serde.workspace = true
-tauri = "2.13"
+tauri = { version = "2.13", features = [] }
 tauri-plugin-dialog = "2.9"
 
 [lints]
