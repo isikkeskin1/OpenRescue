@@ -31,4 +31,8 @@ No personal data is used.
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
+cd apps/desktop && npx tsc --noEmit && npx vitest run
 ```
+
+`crates/app-service/tests/end_to_end.rs` makes the same calls as the interface,
+from opening a source to comparing the saved files.

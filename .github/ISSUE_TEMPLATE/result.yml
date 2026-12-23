@@ -1,0 +1,18 @@
+name: Compatibility result
+description: You tried OpenRescue on real hardware or a real backup, and want to report how it went
+body:
+  - type: markdown
+    attributes:
+      value: Both successes and failures are useful. Leave out serial numbers, names and file contents.
+  - type: input
+    id: device
+    attributes:
+      label: Device model and its OS version, or drive type and file system
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What you did, what was recovered, and how you checked it
+    validations:
+      required: true

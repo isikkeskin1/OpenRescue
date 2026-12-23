@@ -15,7 +15,9 @@ Engineering analysis, not legal advice.
 ## Direct dependencies
 
 Every direct Rust dependency is MIT, Apache-2.0 or dual-licensed. The full
-transitive list is enforced by `deny.toml` in CI.
+transitive list is enforced by `deny.toml` in CI. Five transitive crates of the
+desktop shell are MPL-2.0, which is compatible with the GPL. The texts of all
+shipped licenses are collected by `scripts/notices.py`.
 
 ## Evaluated, not included
 

@@ -1,0 +1,23 @@
+name: Something does not work
+description: A crash, a wrong result or a file that should have been found
+body:
+  - type: markdown
+    attributes:
+      value: Do not attach recovered files, backups, disk images or passwords. They contain personal data.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: What were you recovering from?
+      placeholder: 64 GB SD card, exFAT, from a camera
+  - type: input
+    id: version
+    attributes:
+      label: OpenRescue version and Windows version
+    validations:
+      required: true
