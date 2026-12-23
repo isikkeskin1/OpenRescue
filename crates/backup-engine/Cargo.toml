@@ -11,20 +11,25 @@ publish.workspace = true
 [dependencies]
 rescue-core.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 plist = "1.11"
 rusqlite = { version = "0.44", features = ["bundled"] }
-aes = "0.9"
-aes-kw = "0.3"
-cbc = "0.2"
-pbkdf2 = "0.13"
-hmac = "0.13"
+aes = { version = "0.9", features = ["zeroize"] }
+aes-kw = { version = "0.3", features = ["zeroize"] }
+cbc = { version = "0.2", features = ["zeroize"] }
+hmac = { version = "0.13", features = ["zeroize"] }
 sha1 = "0.11"
 sha2.workspace = true
 zeroize = "1.9"
 tempfile.workspace = true
+# Notes bodies are gzip-compressed.
+flate2 = "1.1"
 
 [dev-dependencies]
 proptest.workspace = true
+serde_json.workspace = true
+# Second implementation to compare our cancellable PBKDF2 loop with.
+pbkdf2 = "0.13"
 
 [lints]
 workspace = true
