@@ -1,0 +1,20 @@
+[package]
+name = "app-service"
+description = "Composes the engines into the jobs and result sessions used by every OpenRescue application"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rescue-core.workspace = true
+device-manager = { path = "../device-manager" }
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

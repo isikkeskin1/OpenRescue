@@ -91,6 +91,33 @@ impl Exporter {
         })
     }
 
+    /// Saves a stream of unknown length, such as a decrypted or remote file.
+    /// Fails if it exceeds `limit`, so a hostile sender cannot fill the disk.
+    pub fn export_reader(
+        &self,
+        name: &str,
+        reader: &mut dyn Read,
+        limit: u64,
+        job: &Job,
+    ) -> Result<ExportOutcome> {
+        let mut total = 0u64;
+        self.write_verified(name, job, |buf| {
+            loop {
+                match reader.read(buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => job.check()?,
+                    Err(e) => return Err(e.into()),
+                    Ok(n) => {
+                        total += n as u64;
+                        if total > limit {
+                            return Err(Error::invalid("stream", "it is longer than expected"));
+                        }
+                        return Ok(n);
+                    }
+                }
+            }
+        })
+    }
+
     /// Writes to a temporary file, reads it back, then gives it a name that
     /// did not exist. A failure at any point leaves no partial file behind.
     fn write_verified(
@@ -297,6 +324,17 @@ mod tests {
             Err(Error::Cancelled)
         ));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn streams_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = Exporter::new(dir.path(), &[]).unwrap();
+        let ok = ex.export_reader("a", &mut &b"abc"[..], 3, &Job::new());
+        assert_eq!(ok.unwrap().bytes, 3);
+        let endless = ex.export_reader("b", &mut std::io::repeat(0), 1 << 21, &Job::new());
+        assert!(endless.is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

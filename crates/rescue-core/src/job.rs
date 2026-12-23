@@ -16,7 +16,7 @@ const UNKNOWN: u64 = u64::MAX;
 pub struct Job(Arc<Inner>);
 
 struct Inner {
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     done: AtomicU64,
     total: AtomicU64,
 }
@@ -24,7 +24,7 @@ struct Inner {
 impl Default for Inner {
     fn default() -> Self {
         Self {
-            cancelled: AtomicBool::new(false),
+            cancelled: Arc::default(),
             done: AtomicU64::new(0),
             total: AtomicU64::new(UNKNOWN),
         }
@@ -34,6 +34,13 @@ impl Default for Inner {
 impl Job {
     pub fn new() -> Self {
         Self::default()
+    }
+    /// Shares cancellation with this job but measures its own progress.
+    pub fn child(&self) -> Self {
+        Self(Arc::new(Inner {
+            cancelled: self.0.cancelled.clone(),
+            ..Inner::default()
+        }))
     }
     pub fn cancel(&self) {
         self.0.cancelled.store(true, Ordering::Relaxed);
@@ -58,5 +65,20 @@ impl Job {
             done: self.0.done.load(Ordering::Relaxed),
             total: (total != UNKNOWN).then_some(total),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_shares_cancellation_but_not_progress() {
+        let parent = Job::new();
+        let child = parent.child();
+        child.set_done(9);
+        assert_eq!(parent.progress().done, 0);
+        parent.cancel();
+        assert!(child.check().is_err());
     }
 }
