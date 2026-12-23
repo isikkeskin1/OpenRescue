@@ -24,7 +24,7 @@ impl Exporter {
     /// destination may not be on a volume listed in `source_volumes`.
     pub fn new(dest: impl Into<PathBuf>, source_volumes: &[PathBuf]) -> Result<Self> {
         let dest = dest.into();
-        fs::create_dir_all(nearest_existing(&dest, source_volumes)?)?;
+        fs::create_dir_all(check_destination(&dest, source_volumes)?)?;
         fs::create_dir_all(&dest)?;
         Ok(Self {
             dest: dest.canonicalize()?,
@@ -169,7 +169,7 @@ impl Exporter {
 
 /// Finds the closest existing ancestor and rejects it if it is on a source
 /// volume. Nothing is created before this check passes.
-fn nearest_existing(dest: &Path, source_volumes: &[PathBuf]) -> Result<PathBuf> {
+pub fn check_destination(dest: &Path, source_volumes: &[PathBuf]) -> Result<PathBuf> {
     let abs = std::path::absolute(dest)?;
     let base = abs
         .ancestors()

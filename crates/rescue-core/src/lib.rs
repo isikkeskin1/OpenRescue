@@ -11,7 +11,7 @@ pub mod source;
 
 pub use artifact::*;
 pub use error::{Error, Result};
-pub use export::{ExportOutcome, Exporter, sanitize_component};
+pub use export::{ExportOutcome, Exporter, check_destination, sanitize_component};
 pub use job::{Job, Progress};
 pub use planner::{Plan, Situation, plan};
 pub use source::{FileSource, MemorySource, Source, Window};
