@@ -54,6 +54,11 @@ fn disk() -> Vec<u8> {
     let mut v = FatVolume::new(16, 5000, 1);
     let gone = v.add(0, "holiday photo.png", PNG1);
     v.add(0, "kept.txt", b"still here");
+    let mut kept = PNG1.to_vec();
+    // Another picture: a comment chunk makes its bytes differ.
+    let at = kept.len() - 12;
+    kept.splice(at..at, *b"\0\0\0\x02tEXtk\0\x6a\x2a\x6c\xe0");
+    v.add(0, "kept.png", &kept);
     v.delete(gone);
     let volume = v.image();
     let start = 128;
@@ -92,7 +97,7 @@ fn a_disk_image_is_scanned_and_saved() {
         .iter()
         .filter(|i| i.category == "Photos")
         .collect();
-    assert_eq!(pictures.len(), 2, "{pictures:?}");
+    assert_eq!(pictures.len(), 3, "{pictures:?}");
     let gone = index(&*s, "holiday photo.png");
     assert_eq!(s.items()[gone].state, "deleted");
     assert!(matches!(
@@ -117,6 +122,15 @@ fn a_disk_image_is_scanned_and_saved() {
     assert_eq!(files["kept.txt"], b"still here");
     assert_eq!(fs::read(&path).unwrap(), content, "the image was changed");
 
+    // A picture that was never deleted is not offered as a find.
+    let only_lost = ScanOptions {
+        existing: false,
+        ..options
+    };
+    let s = session(storage::scan(&target, only_lost, &Ctx::default()).unwrap());
+    let names: Vec<_> = s.items().iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+
     // Only the partition: the picture before it is out of reach.
     let part = ScanOptions {
         partition: Some(1),
@@ -125,7 +139,7 @@ fn a_disk_image_is_scanned_and_saved() {
     let s = session(storage::scan(&target, part, &Ctx::default()).unwrap());
     assert_eq!(
         s.items().iter().filter(|i| i.category == "Photos").count(),
-        1
+        2
     );
 }
 

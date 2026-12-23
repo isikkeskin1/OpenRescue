@@ -8,7 +8,7 @@ use carving_engine::CarveOptions;
 use device_manager::volumes::{RawVolume, list_volumes};
 use filesystem_engine::{list_partitions, scan as scan_filesystem};
 use rescue_core::{
-    Artifact, Confidence, Content, FileSource, ScanReport, Source, Window, check_destination,
+    Artifact, Confidence, Content, FileSource, ScanReport, Source, State, Window, check_destination,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -151,6 +151,9 @@ pub fn scan(target: &Target, options: ScanOptions, ctx: &Ctx) -> Result<Outcome>
             return Err(Fault::new("failed", "That partition is no longer there."));
         }
     }
+    // A search by content also finds files that were never deleted. Listing them
+    // first is the only way to recognise those.
+    let with_existing = options.existing || options.carve;
     if options.undelete {
         if parts.is_empty() {
             report.warnings.push(
@@ -167,7 +170,7 @@ pub fn scan(target: &Target, options: ScanOptions, ctx: &Ctx) -> Result<Outcome>
             };
             let job = ctx.stage("Reading the file system", true);
             let window = Window::new(whole, p.start, p.len);
-            match scan_filesystem(&window, &label, o.acquisition, options.existing, &job) {
+            match scan_filesystem(&window, &label, o.acquisition, with_existing, &job) {
                 Ok(mut found) => {
                     for a in &mut found.artifacts {
                         shift(a, p.start);
@@ -211,6 +214,11 @@ pub fn scan(target: &Target, options: ScanOptions, ctx: &Ctx) -> Result<Outcome>
             }
         }
         report.warnings.append(&mut found.warnings);
+    }
+    if !options.existing {
+        report
+            .artifacts
+            .retain(|a| a.provenance.state != State::Existing);
     }
     Ok(Outcome {
         warnings: report.warnings,
