@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
 
 export type Situation =
@@ -143,3 +144,11 @@ export function errorText(e: unknown): string {
 export function errorCode(e: unknown): string {
   return typeof e === "object" && e && "code" in e ? String(e.code) : "";
 }
+
+/** The window draws its own title bar. In a browser these do nothing. */
+const inApp = () => "__TAURI_INTERNALS__" in window;
+export const windowControls = {
+  minimize: async () => { if (inApp()) await getCurrentWindow().minimize(); },
+  toggleMaximize: async () => { if (inApp()) await getCurrentWindow().toggleMaximize(); },
+  close: async () => { if (inApp()) await getCurrentWindow().close(); },
+};

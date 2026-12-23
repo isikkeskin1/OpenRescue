@@ -47,7 +47,13 @@ export const mockApi: Api = {
     return { total: items.length, matched: m.length, items: m.slice(q.offset, q.offset + q.limit), categories: [["Photos", 3750], ["Videos", 1250]], states: states.map((s) => [s, 1666]) };
   },
   matchIds: async (_s, q) => match(q).map((i) => i.id),
-  preview: async () => ({ kind: "none", reason: "No preview for this type of file." }),
+  preview: async (_s, id) => {
+    const n = Number(id);
+    if (n % 4 === 0) return { kind: "none", reason: "No preview for this type of file." };
+    const hue = (n * 47) % 360;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><defs><linearGradient id="g" x2="0" y2="1"><stop stop-color="hsl(${hue} 60% 62%)"/><stop offset="1" stop-color="hsl(${(hue + 50) % 360} 65% 78%)"/></linearGradient></defs><rect width="400" height="300" fill="url(#g)"/><circle cx="${80 + (n * 31) % 240}" cy="90" r="32" fill="#fff" opacity=".85"/><path d="M0 300V210L${90 + n % 60} 130 190 220 ${270 + n % 50} 150 400 240V300Z" fill="hsl(${hue} 40% 26%)"/></svg>`;
+    return { kind: "image", mime: "image/svg+xml", data: btoa(svg) };
+  },
   exportItems: (_s, ids, dest) => job(done({ export: { saved: ids.length, dest, failed: [] } })),
   closeSession: async () => {},
   backups: async () => [{ path: "b", device_name: "Test iPhone", product_type: "iPhone14,5", os_version: "18.1", last_backup: 1_764_000_000, encrypted: true, complete: true, problems: [] }],

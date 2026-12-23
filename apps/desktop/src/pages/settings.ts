@@ -1,30 +1,36 @@
+import { ArrowUpRight, CloudOff, FlaskConical, Scale } from "lucide";
 import { api } from "../api";
 import { t } from "../i18n";
-import { button, h, header, list } from "../ui/dom";
+import { button, group, h, header, row, rows } from "../ui/dom";
+import { logo } from "../ui/logo";
 
-export type Theme = "system" | "light" | "dark";
+export type Theme = "dark" | "light" | "system";
+const themes: [Theme, string][] = [["dark", "Dark"], ["light", "Light"], ["system", "Same as Windows"]];
+
 export function applyTheme(theme: Theme): void {
-  if (theme === "system") delete document.documentElement.dataset.theme;
-  else document.documentElement.dataset.theme = theme;
+  const light = theme === "light" || (theme === "system" && matchMedia("(prefers-color-scheme: light)").matches);
+  document.documentElement.dataset.theme = light ? "light" : "dark";
 }
 export function savedTheme(): Theme {
   const v = localStorage.getItem("theme");
-  return v === "light" || v === "dark" ? v : "system";
+  return v === "light" || v === "system" ? v : "dark";
 }
 
 export function settingsPage(): HTMLElement {
-  const theme = h("select", { id: "theme" }, ...([["system", "Same as Windows"], ["light", "Light"], ["dark", "Dark"]] as const)
-    .map(([v, text]) => h("option", { value: v }, t(text))));
-  theme.value = savedTheme();
-  theme.addEventListener("change", () => { localStorage.setItem("theme", theme.value); applyTheme(theme.value as Theme); });
-  return h("div", { class: "page" }, header(t("Settings"), t("OpenRescue {version}", { version: "0.1.0" })),
-    h("div", { class: "stack prose" },
-      h("div", { class: "field" }, h("label", { for: "theme" }, t("Appearance")), theme),
-      h("h2", {}, t("Early version")),
-      h("p", {}, t("This is a pre-release. It has been tested with generated test data, not yet with a wide range of real devices. Work on a disk image when the data matters.")),
-      h("h2", {}, t("Privacy")),
-      list([t("No account, advertising or usage tracking."), t("Files, messages and passwords stay on this computer."), t("Links open in your browser only when you choose them.")]),
-      h("h2", {}, t("License")),
-      h("p", {}, t("Free software under the GNU General Public License, version 3 or later. It comes with no warranty.")),
-      button(t("Source code"), () => void api.openLink("https://github.com/isikkeskin1/OpenRescue"))));
+  const options = themes.map(([value, text]) => h("button", {
+    type: "button", "aria-pressed": String(savedTheme() === value),
+    onclick: () => {
+      localStorage.setItem("theme", value);
+      applyTheme(value);
+      options.forEach((o, i) => o.setAttribute("aria-pressed", String(themes[i]![0] === value)));
+    },
+  }, t(text)));
+  return h("div", { class: "page narrow" }, header(t("Settings"), ""),
+    group(t("Appearance"), h("div", { class: "row" }, h("div", { class: "row-text" }, h("strong", {}, t("Theme"))),
+      h("div", { class: "segment", role: "group", "aria-label": t("Theme") }, ...options))),
+    group(t("About"), h("div", { class: "row" }, logo(44), h("div", { class: "row-text" }, h("strong", {}, "OpenRescue"), h("span", {}, t("Version {v}", { v: "0.1.0" }))),
+      button(t("Source code"), () => void api.openLink("https://github.com/isikkeskin1/OpenRescue"), "plain", {}, ArrowUpRight)),
+      rows(row(FlaskConical, t("Early version"), t("Tested with generated data, not yet with a wide range of real devices. Work on a disk image when the data matters."), null, "amber"),
+        row(CloudOff, t("Private by design"), t("No account, advertising or tracking. Files, messages and passwords stay on this computer."), null, "green"),
+        row(Scale, t("Free software"), t("GNU General Public License, version 3 or later. It comes with no warranty."), null, "blue"))));
 }

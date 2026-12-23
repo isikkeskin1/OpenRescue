@@ -1,20 +1,18 @@
-import { api, errorCode, errorText, type Partition, type StorageInfo, type Target, type Volume } from "../api";
+import { Copy, Disc, FileSearch, HardDrive, HardDriveDownload, Layers, RefreshCw, ScanSearch, Usb, type IconNode } from "lucide";
+import { api, errorCode, errorText, type StorageInfo, type Target, type Volume } from "../api";
 import { bytes, t } from "../i18n";
-import { button, fill, h, header, list, notice } from "../ui/dom";
+import { button, empty, fill, group, h, header, iconButton, limits, list, loading, notice, row, rows, subhead, tile, toggle } from "../ui/dom";
 import { runJob } from "../ui/job";
 import { resultsView } from "../ui/results";
 import type { PageHost } from "../main";
 
-const kinds: Record<string, string> = {
-  fixed: "Internal or fixed drive", removable: "Removable drive", network: "Network drive", optical: "Optical drive",
+const kinds: Record<string, [string, IconNode, string]> = {
+  fixed: ["Internal or fixed drive", HardDrive, "blue"], removable: ["Removable drive", Usb, "teal"], optical: ["Optical drive", Disc, "violet"],
 };
 
 export function storagePage(host: PageHost): HTMLElement {
-  const content = h("div", { class: "stack" });
-  const root = h("div", { class: "page" },
-    header(t("Drives and disk images"), t("Find deleted and lost files. The drive being recovered is only read, never changed."),
-      button(t("Open disk image"), () => void pickImage())),
-    content);
+  const page = h("div", { class: "page" });
+  const step = (...children: Parameters<typeof fill>[1][]) => { fill(page, ...children); page.querySelector("h1")?.focus(); };
 
   async function pickImage(): Promise<void> {
     const path = await api.pickFile(t("Disk images"), ["img", "dd", "raw", "bin", "iso", "001"]);
@@ -22,93 +20,94 @@ export function storagePage(host: PageHost): HTMLElement {
   }
   async function start(): Promise<void> {
     host.setSession(null);
-    fill(content, h("p", { class: "muted" }, t("Looking for drives")));
+    const content = h("div", { class: "stack" }, loading(t("Looking for drives")));
+    fill(page, header(t("Drives and images"), t("Find deleted and lost files. The drive is only read, never changed."),
+      iconButton(t("Refresh"), RefreshCw, () => void start()), button(t("Open disk image"), () => void pickImage(), "plain", {}, FileSearch)), content);
     try {
       const volumes = (await api.volumes()).filter((v) => v.kind !== "network");
-      fill(content, 
-        notice("info", t("Stop using the drive that lost the files."),
-          h("p", {}, t("Anything saved to it can overwrite what you want back. Save recovered files to a different drive."))),
-        volumes.length ? h("div", { class: "list", role: "list" }, ...volumes.map(row))
-          : h("p", { class: "empty" }, t("No drives were found. Connect one, or open a disk image.")),
-        button(t("Refresh"), () => void start(), "quiet"));
+      fill(content,
+        notice("warn", t("Stop using the drive that lost the files."), t("Anything saved to it can overwrite what you want back. Save recovered files to a different drive.")),
+        volumes.length ? group(t("Connected drives"), rows(...volumes.map(volume)))
+          : empty(HardDrive, t("No drives were found"), t("Connect one, or open a disk image."), button(t("Open disk image"), () => void pickImage(), "primary")));
     } catch (e) {
       fill(content, notice("error", t("Drives could not be listed"), errorText(e)), button(t("Try again"), () => void start()));
     }
   }
-  function row(v: Volume): HTMLElement {
+  function volume(v: Volume): HTMLElement {
+    const [kind, glyph, tone] = kinds[v.kind] ?? [v.kind, HardDrive, ""];
     const name = v.label ? `${v.label} (${v.root.replace("\\", "")})` : v.root;
-    return h("div", { class: "list-row", role: "listitem" },
-      h("div", {}, h("strong", {}, h("bdi", {}, name)), h("span", { class: "muted" }, [t(kinds[v.kind] ?? v.kind), v.filesystem].filter(Boolean).join(" · "))),
-      h("span", { class: "num muted" }, v.total ? t("{free} free of {total}", { free: bytes(v.free), total: bytes(v.total) }) : t("No media")),
-      button(t("Choose"), () => void inspect({ kind: "volume", root: v.root }, name), "plain", { disabled: !v.total, "aria-label": t("Choose {name}", { name }) }));
+    const used = v.total ? (v.total - v.free) / v.total : 0;
+    const usage = v.total ? h("div", { class: "usage" }, h("span", { class: "num" }, t("{free} free of {total}", { free: bytes(v.free), total: bytes(v.total) })),
+      h("div", { class: "bar", "aria-hidden": "true" }, h("i", { style: `width:${(used * 100).toFixed(1)}%` }))) : null;
+    const el = row(glyph, name, [t(kind), v.filesystem, !v.total && t("No media")].filter(Boolean).join(" · "), usage, tone);
+    el.append(button(t("Choose"), () => void inspect({ kind: "volume", root: v.root }, name), "plain", { disabled: !v.total, "aria-label": t("Choose {name}", { name }) }));
+    return el;
   }
   async function inspect(target: Target, name: string): Promise<void> {
-    fill(content, h("p", { class: "muted" }, t("Reading the drive layout")));
+    fill(page, subhead(name, "", () => void start()), loading(t("Reading the drive layout")));
     try {
       options(target, name, await api.inspect(target));
     } catch (e) {
       const admin = errorCode(e) === "permission";
-      fill(content, 
-        notice("error", admin ? t("Administrator rights are needed") : t("This could not be opened"), h("p", {}, errorText(e)),
-          admin ? h("p", {}, t("Close OpenRescue, right-click it and choose Run as administrator. Disk images can be opened without this.")) : null),
-        button(t("Back"), () => void start()));
+      step(subhead(name, "", () => void start()),
+        notice("error", admin ? t("Administrator rights are needed") : t("This could not be opened"), errorText(e),
+          admin && h("p", {}, t("Close OpenRescue, right-click it and choose Run as administrator. Disk images can be opened without this."))));
     }
   }
   function options(target: Target, name: string, info: StorageInfo): void {
     let part: number | null = null;
-    const check = (id: string, text: string, hint: string, on: boolean) => {
-      const input = h("input", { type: "checkbox", id });
-      input.checked = on;
-      return { input, el: h("div", { class: "check" }, input, h("label", { for: id }, h("strong", {}, text), h("span", {}, hint))) };
+    const undelete = toggle("m-undelete", t("Deleted files"), t("Keeps names and folders. Works on FAT, exFAT and NTFS."), true);
+    const existing = toggle("m-existing", t("Include files that are not deleted"), t("Useful when the drive no longer opens normally."), false);
+    const carve = toggle("m-carve", t("Search by content"), t("Reads everything and recognises files by structure. Slower, and names are lost."), false);
+    const go = button(t("Start scan"), () => void scan(), "primary", {}, ScanSearch);
+    const sync = () => {
+      go.disabled = !undelete.input.checked && !carve.input.checked;
+      existing.input.disabled = !undelete.input.checked;
     };
-    const undelete = check("m-undelete", t("Deleted files"), t("Uses what the file system still remembers. Keeps names and folders. FAT, exFAT and NTFS."), true);
-    const carve = check("m-carve", t("Search by content"), t("Reads everything and recognises files by their structure. Slower. Names are lost."), false);
-    const existing = check("m-existing", t("Include files that are not deleted"), t("Useful when the drive no longer opens normally."), false);
-    const go = button(t("Start scan"), () => void scan(), "primary");
-    const sync = () => { go.disabled = !undelete.input.checked && !carve.input.checked; existing.input.disabled = !undelete.input.checked; };
     [undelete, carve].forEach((c) => c.input.addEventListener("change", sync));
-    const radio = (p: Partition | null, text: string, sub: string) => {
-      const input = h("input", { type: "radio", name: "part", onchange: () => { part = p?.index ?? null; } });
-      input.checked = p === null;
-      return h("label", { class: "list-row" }, input, h("span", {}, text), h("span", { class: "num muted" }, sub));
+    const radio = (index: number | null, glyph: IconNode, title: string, sub: string) => {
+      const input = h("input", { type: "radio", name: "part", onchange: () => { part = index; } });
+      input.checked = index === null;
+      return h("label", { class: "row" }, tile(glyph), h("span", { class: "row-text" }, h("strong", {}, h("bdi", {}, title)), h("span", { class: "num" }, sub)), input);
     };
-    const area = h("div", { class: "stack" });
-    fill(content, 
-      h("div", { class: "row" }, h("h2", {}, h("bdi", {}, name)), h("span", { class: "muted num" }, bytes(info.size))),
-      info.warnings.length ? notice("warn", t("Worth knowing"), list(info.warnings)) : null,
-      info.partitions.length ? h("fieldset", { class: "list" }, h("legend", {}, t("Where to look")),
-        radio(null, t("Everything"), bytes(info.size)),
-        ...info.partitions.map((p) => radio(p, [t("Partition {n}", { n: p.index + 1 }), p.name].filter(Boolean).join(": "), [p.fs ?? p.kind, bytes(p.len)].filter(Boolean).join(" · "))))
-        : null,
-      h("fieldset", {}, h("legend", {}, t("How to look")), undelete.el, existing.el, carve.el),
-      h("p", { class: "muted" }, t("On an SSD, deleted files are usually erased by the drive within minutes. A scan may correctly find nothing.")),
-      h("div", { class: "actions start" }, go,
-        button(t("Copy to an image first"), () => void image()), button(t("Back"), () => void start(), "quiet")),
-      area);
+    const back = () => options(target, name, info);
+    step(subhead(name, bytes(info.size), () => void start()),
+      info.warnings.length > 0 && notice("warn", t("Worth knowing"), list(info.warnings)),
+      h("div", { class: "split" },
+        group(t("How to look"), undelete.el, existing.el, carve.el),
+        info.partitions.length > 0 && h("div", { role: "radiogroup", "aria-label": t("Where to look") }, group(t("Where to look"), radio(null, Layers, t("Everything"), bytes(info.size)),
+          ...info.partitions.map((p) => radio(p.index, HardDrive, [t("Partition {n}", { n: p.index + 1 }), p.name].filter(Boolean).join(": "), [p.fs ?? p.kind, bytes(p.len)].filter(Boolean).join(" · ")))))),
+      h("div", { class: "actions" }, go, button(t("Copy to an image first"), () => void image(), "plain", {}, Copy)),
+      h("p", { class: "fine" }, t("On an SSD, deleted files are usually erased by the drive within minutes. A scan may correctly find nothing.")));
+
     async function scan(): Promise<void> {
-      go.disabled = true;
+      const area = h("div", { class: "center" });
+      step(subhead(name, t("The drive is only being read"), back), area);
       const s = await runJob(area, api.scan(target, part, undelete.input.checked, carve.input.checked, existing.input.checked && undelete.input.checked));
-      sync();
+      // The user may have gone back while the scan was running.
+      if (!area.isConnected) {
+        if (s.session !== null) void api.closeSession(s.session);
+        return;
+      }
       if (s.session === null) {
         fill(area, notice(s.state === "cancelled" ? "info" : "error", s.state === "cancelled" ? t("Scan cancelled") : t("The scan failed"), s.error?.message));
         return;
       }
       host.setSession(s.session);
-      fill(content, 
-        h("div", { class: "row" }, h("h2", {}, h("bdi", {}, name)), button(t("New scan"), () => void start(), "quiet")),
-        s.warnings.length ? h("details", { class: "notice warn" }, h("summary", {}, t("Limits of this scan")), list(s.warnings)) : null,
-        resultsView(s.session));
+      step(subhead(name, "", () => { host.setSession(null); back(); }), limits(t("Limits of this scan"), s.warnings), resultsView(s.session));
     }
     async function image(): Promise<void> {
       const out = await api.pickSave(t("Save disk image on a different drive"), "recovery.img");
       if (!out) return;
+      const area = h("div", { class: "center" });
+      step(subhead(name, t("Copying to an image"), back), area);
       const s = await runJob(area, api.createImage(target, out));
       fill(area, s.state === "done"
-        ? notice(s.warnings.length ? "warn" : "info", t("The image was saved and verified"), s.warnings.length ? list(s.warnings) : null,
-          button(t("Open this image"), () => void inspect({ kind: "image", path: out }, out), "plain"))
+        ? empty(HardDriveDownload, t("The image was saved and verified"), s.warnings.length ? list(s.warnings) : t("Scan the image, and leave the original drive alone."),
+          button(t("Open this image"), () => void inspect({ kind: "image", path: out }, out), "primary"))
         : notice(s.state === "cancelled" ? "info" : "error", s.state === "cancelled" ? t("Copy paused. Choose the same file to continue it.") : t("The image could not be created"), s.error?.message));
     }
   }
   void start();
-  return root;
+  return page;
 }

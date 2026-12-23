@@ -28,9 +28,9 @@ export function bytes(n: number | null): string {
 export function count(n: number): string {
   return n.toLocaleString(locale);
 }
-export function date(seconds: number | null): string {
+export function date(seconds: number | null, time = true): string {
   if (seconds === null) return "";
   const d = new Date(seconds * 1000);
   return Number.isNaN(d.getTime()) ? "" :
-    d.toLocaleString(locale, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    d.toLocaleString(locale, { year: "numeric", month: "short", day: "numeric", ...(time && { hour: "2-digit", minute: "2-digit" }) });
 }

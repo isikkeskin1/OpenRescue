@@ -34,7 +34,7 @@ describe("shell", () => {
     expect(r.violations.map((v) => `${v.id}: ${v.nodes[0]?.html}`)).toEqual([]);
   });
   it("shows a plan and leads to the matching page", async () => {
-    button("I deleted something important").click();
+    $(".situation")!.click();
     await see("Do this first");
     button("Open drives and images").click();
     await see("Stop using the drive");
@@ -74,11 +74,11 @@ describe("storage", () => {
   it("never turns a recovered name into markup", async () => {
     await openResults();
     expect(document.body.textContent).toContain("<img src=x");
-    expect($(".rows img")).toBeNull();
+    expect($(".cell-name img")).toBeNull();
   });
   it("renders only visible rows, filters, and exports the selection", async () => {
     await openResults();
-    expect(document.querySelectorAll(".rows .grid-row").length).toBeLessThan(60);
+    expect(document.querySelectorAll(".canvas .grid-row").length).toBeLessThan(60);
     const search = $<HTMLInputElement>('input[type="search"]')!;
     search.value = "IMG_0042";
     search.dispatchEvent(new Event("input"));
@@ -90,6 +90,15 @@ describe("storage", () => {
     await see("Saved and verified 1 items");
     expect(spy).toHaveBeenCalledWith(1, ["42"], "D:\\Recovered");
     expect(items[42]!.name).toBe("IMG_0042.jpg");
+  });
+  it("offers a gallery that can be moved through with the arrow keys", async () => {
+    await openResults();
+    $('[aria-label="Gallery"]')!.click();
+    expect(document.querySelectorAll(".canvas .card").length).toBeGreaterThan(4);
+    const grid = $('[role="grid"]')!;
+    grid.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    grid.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+    await see("1 selected");
   });
   it("frees the session when leaving", async () => {
     await openResults();
