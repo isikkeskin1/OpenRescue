@@ -32,7 +32,7 @@ export const mockApi: Api = {
     { root: "F:\\", label: "", filesystem: "", kind: "removable", total: 0, free: 0 }],
   inspect: async (t) => {
     if (t.kind === "volume" && t.root === "C:\\") throw { code: "permission", message: "Windows did not allow direct access to this drive." };
-    return { size: 64e9, scheme: "mbr", warnings: [], partitions: [{ index: 0, start: 0, len: 63e9, kind: "exFAT", name: "CAMERA", fs: "exFAT" }] };
+    return { size: 64e9, scheme: "mbr", warnings: [], partitions: [{ index: 1, start: 0, len: 63e9, kind: "exFAT", name: "CAMERA", fs: "exFAT" }] };
   },
   scan: () => job(done({ session: 1, warnings: ["Fragmented deleted files may be incomplete."] })),
   createImage: () => job(done()),

@@ -76,7 +76,7 @@ export function storagePage(host: PageHost): HTMLElement {
       h("div", { class: "split" },
         group(t("How to look"), undelete.el, existing.el, carve.el),
         info.partitions.length > 0 && h("div", { role: "radiogroup", "aria-label": t("Where to look") }, group(t("Where to look"), radio(null, Layers, t("Everything"), bytes(info.size)),
-          ...info.partitions.map((p) => radio(p.index, HardDrive, [t("Partition {n}", { n: p.index + 1 }), p.name].filter(Boolean).join(": "), [p.fs ?? p.kind, bytes(p.len)].filter(Boolean).join(" · ")))))),
+          ...info.partitions.map((p) => radio(p.index, HardDrive, [p.index ? t("Partition {n}", { n: p.index }) : t("Whole volume"), p.name].filter(Boolean).join(": "), [p.fs ?? p.kind, bytes(p.len)].filter(Boolean).join(" · ")))))),
       h("div", { class: "actions" }, go, button(t("Copy to an image first"), () => void image(), "plain", {}, Copy)),
       h("p", { class: "fine" }, t("On an SSD, deleted files are usually erased by the drive within minutes. A scan may correctly find nothing.")));
 
