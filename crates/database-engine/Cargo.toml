@@ -1,0 +1,21 @@
+[package]
+name = "database-engine"
+description = "SQLite analysis and deleted-record recovery"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rescue-core.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+tempfile.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

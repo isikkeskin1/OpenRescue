@@ -1,0 +1,30 @@
+[package]
+name = "backup-engine"
+description = "Fault-tolerant iOS backup discovery, decryption and extraction"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rescue-core.workspace = true
+serde.workspace = true
+plist = "1.11"
+rusqlite = { version = "0.44", features = ["bundled"] }
+aes = "0.9"
+aes-kw = "0.3"
+cbc = "0.2"
+pbkdf2 = "0.13"
+hmac = "0.13"
+sha1 = "0.11"
+sha2.workspace = true
+zeroize = "1.9"
+tempfile.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
