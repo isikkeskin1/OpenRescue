@@ -1,7 +1,6 @@
 use super::Found;
 use crate::Kind;
 use crate::reader::Reader;
-use rescue_core::Confidence;
 
 const MAX: u64 = 1 << 30;
 /// Longest run without an object end that still counts as the same file.
@@ -40,7 +39,7 @@ pub(super) fn parse(r: &mut Reader, start: u64) -> Option<Found> {
         }
     }
     if let Some(end) = end {
-        return Some(Found::whole(Kind::Pdf, end - start, Confidence::High));
+        return Some(Found::whole(Kind::Pdf, end - start));
     }
     // No trailer: keep the run of complete objects, stopping before the next PDF.
     let limit = r.find(start + 5, b"%PDF-").unwrap_or(r.len);

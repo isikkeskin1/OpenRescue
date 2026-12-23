@@ -419,7 +419,7 @@ fn analysis_agrees_with_sqlite() {
     let (db, _) = f.files();
     let a = analyze(
         &rescue_core::MemorySource(db),
-        None,
+        Sidecars::default(),
         &rescue_core::Job::new(),
     )
     .unwrap();
@@ -567,7 +567,7 @@ fn throughput() {
     let mib = db.len() as f64 / 1048576.0;
     let db = rescue_core::MemorySource(db);
     let t = std::time::Instant::now();
-    analyze(&db, None, &rescue_core::Job::new()).unwrap();
+    analyze(&db, Sidecars::default(), &rescue_core::Job::new()).unwrap();
     println!(
         "analyze: {mib:.0} MiB, {:.0} MiB/s",
         mib / t.elapsed().as_secs_f64()
@@ -575,7 +575,7 @@ fn throughput() {
     let t = std::time::Instant::now();
     let r = recover(
         &db,
-        None,
+        Sidecars::default(),
         &RecoverOptions::default(),
         &rescue_core::Job::new(),
     )
@@ -585,4 +585,117 @@ fn throughput() {
         r.rows.len(),
         mib / t.elapsed().as_secs_f64()
     );
+}
+
+/// Copies a database and its journal while a transaction is still open.
+fn interrupted(f: &Fixture) -> (Vec<u8>, Vec<u8>) {
+    let journal = std::fs::read(f.dir.path().join("f.db-journal")).unwrap();
+    (f.files().0, journal)
+}
+
+fn with_journal(db: &[u8], journal: &[u8]) -> Recovery {
+    let journal = rescue_core::MemorySource(journal.to_vec());
+    let db = rescue_core::MemorySource(db.to_vec());
+    let sidecars = Sidecars {
+        wal: None,
+        journal: Some(&journal),
+    };
+    let job = rescue_core::Job::new();
+    let r = recover(&db, sidecars, &RecoverOptions::default(), &job).unwrap();
+    assert_eq!(analyze(&db, sidecars, &job).unwrap(), r.analysis);
+    r
+}
+
+#[test]
+fn hot_journal_is_rolled_back_as_sqlite_does() {
+    for size in [512, 4096, 65536] {
+        let f = Fixture::new(&format!(
+            "PRAGMA page_size={size}; PRAGMA journal_mode=DELETE; PRAGMA cache_size=5; PRAGMA cache_spill=1"
+        ));
+        f.sql(ITEMS);
+        fill(&f, "items", 1..2001, 42, 8);
+        f.sql("DELETE FROM items WHERE id > 1800");
+        let before = f.rows("items");
+        f.sql(
+            "BEGIN; UPDATE items SET name = 'rolled back ' || id; DELETE FROM items WHERE id < 50",
+        );
+        f.sql("WITH RECURSIVE n(i) AS (SELECT 5000 UNION ALL SELECT i+1 FROM n WHERE i<9000) INSERT INTO items SELECT i, 'rolled back', 1, 2, 'new' FROM n");
+        let (db, journal) = interrupted(&f);
+        f.sql("ROLLBACK");
+
+        // SQLite's own answer, from the same two files.
+        let copy = Fixture::new("");
+        let path = copy.dir.path().join("copy.db");
+        std::fs::write(&path, &db).unwrap();
+        std::fs::write(copy.dir.path().join("copy.db-journal"), &journal).unwrap();
+        let sqlite = Fixture {
+            con: rusqlite::Connection::open(&path).unwrap(),
+            dir: copy.dir,
+        };
+        assert!(sqlite.rows("items") == before);
+
+        let r = with_journal(&db, &journal);
+        assert_live(&sqlite, &r, "items");
+        let info = r.analysis.journal.clone().unwrap();
+        assert!(info.rolled_back && info.reliable && info.pages_restored > 0);
+        assert!(!r.analysis.warnings.is_empty());
+        assert!(r.analysis.damaged_pages.is_empty(), "{:?}", r.analysis);
+        let ghosts: Vec<_> = r
+            .rows
+            .iter()
+            .filter(|r| {
+                r.values
+                    .iter()
+                    .any(|v| matches!(v, Value::Text(s) if s.starts_with("rolled back")))
+            })
+            .collect();
+        assert!(ghosts.len() > 1000);
+        assert!(ghosts.iter().all(|r| r.state == RowState::Unknown));
+
+        // Damage in the journal must be admitted, not hidden.
+        let mut bad = journal.clone();
+        let middle = bad.len() / 2 / size * size;
+        for i in 0..size {
+            bad[middle + i] ^= 0x55;
+        }
+        let r = with_journal(&db, &bad);
+        assert!(!r.analysis.journal.unwrap().reliable);
+        let live = |r: &&RecoveredRow| r.state == RowState::Live;
+        assert!(
+            r.rows
+                .iter()
+                .filter(live)
+                .all(|r| r.confidence <= Confidence::Medium)
+        );
+        bad[..8].fill(0xaa);
+        let r = with_journal(&db, &bad);
+        let info = r.analysis.journal.unwrap();
+        assert!(!info.reliable && !info.rolled_back);
+        assert!(
+            r.rows
+                .iter()
+                .filter(live)
+                .all(|r| r.confidence <= Confidence::Medium)
+        );
+
+        // A cleared or empty journal means the transaction finished.
+        bad[..28].fill(0);
+        for done in [bad, Vec::new()] {
+            assert_eq!(with_journal(&db, &done).analysis.journal, None);
+        }
+    }
+}
+
+#[test]
+fn journal_of_the_first_transaction_leaves_nothing_live() {
+    let f = Fixture::new("PRAGMA journal_mode=DELETE; PRAGMA cache_size=5; PRAGMA cache_spill=1");
+    f.sql("BEGIN");
+    f.sql(ITEMS);
+    f.sql("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000) INSERT INTO items SELECT i, 'never', 1, 2, 'new' FROM n");
+    let (db, journal) = interrupted(&f);
+    assert!(!db.is_empty());
+    let r = with_journal(&db, &journal);
+    assert!(r.analysis.journal.unwrap().rolled_back);
+    assert!(!r.rows.is_empty());
+    assert!(r.rows.iter().all(|r| r.state == RowState::Unknown));
 }

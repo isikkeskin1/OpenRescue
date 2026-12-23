@@ -8,6 +8,7 @@ use crate::parsers::{
 };
 use crate::sniff::{HEAD, sniff};
 use crate::sql;
+use crate::stale::private_dir;
 use plist::Value;
 use rescue_core::{
     Confidence, ExportOutcome, Exporter, FileSource, Integrity, Job, MemorySource, Provenance,
@@ -326,7 +327,8 @@ impl Backup {
                 size: record.size,
                 modified: record.modified,
                 present_on_disk: disk.files.contains_key(&id),
-                encrypted: record.encrypted,
+                // Also when the record has lost the key.
+                encrypted: record.encrypted || (self.keys.is_some() && record.size != Some(0)),
                 domain: e.domain,
                 path: e.path,
             });
@@ -596,6 +598,13 @@ impl Backup {
                     "the record holding this file's key is unreadable",
                 ));
             }
+            // Everything but an empty file has a key here, so without one the
+            // bytes on disk are ciphertext and must not pass for content.
+            Some(_) if self.keys.is_some() && (raw.len() > 0 || recorded != Some(0)) => {
+                return Err(BackupError::damaged(
+                    "the key of this file is missing from its record, so it cannot be decrypted",
+                ));
+            }
             _ => {
                 let size = raw.len();
                 (Box::new(raw), size)
@@ -779,15 +788,6 @@ pub(crate) fn list_disk(root: &Path, job: &Job) -> Result<Disk> {
         }
     }
     Ok(out)
-}
-
-fn private_dir() -> Result<TempDir> {
-    let mut b = tempfile::Builder::new();
-    b.prefix("openrescue-");
-    // Windows temporary folders are private to the user already.
-    #[cfg(unix)]
-    b.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    Ok(b.tempdir()?)
 }
 
 fn copy_to(source: &dyn Source, len: u64, to: &Path, job: &Job) -> Result<()> {

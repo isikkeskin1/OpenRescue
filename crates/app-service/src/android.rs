@@ -181,8 +181,8 @@ pub fn pull(
     progress.set_total(files.len() as u64);
     let mut out = ExportSummary {
         dest: dest.display().to_string(),
-        saved: 0,
         failed,
+        ..Default::default()
     };
     for (n, (remote, folder)) in files.iter().enumerate() {
         // The file's own byte counts must not disturb the count of files.

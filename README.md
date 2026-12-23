@@ -54,6 +54,7 @@ Reading a drive directly needs administrator rights. Disk images and backups do 
 [Testing](docs/TESTING.md) ·
 [Threat model](docs/THREAT_MODEL.md) ·
 [Progress](PROGRESS.md) ·
+[Roadmap](docs/ROADMAP.md) ·
 [Contributing](CONTRIBUTING.md) ·
 [Security](SECURITY.md)
 

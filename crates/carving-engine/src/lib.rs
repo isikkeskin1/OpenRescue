@@ -185,7 +185,7 @@ fn next_block(offset: u64, block: u64) -> u64 {
 fn read_tolerant(src: &dyn Source, pos: u64, buf: &mut [u8], job: &Job) -> Result<Vec<u64>> {
     match src.read_exact_at(pos, buf) {
         Ok(()) => return Ok(Vec::new()),
-        Err(Error::Io(_)) => {}
+        Err(e) if e.is_bad_read() => {}
         Err(e) => return Err(e),
     }
     let mut lost = Vec::new();
@@ -194,7 +194,7 @@ fn read_tolerant(src: &dyn Source, pos: u64, buf: &mut [u8], job: &Job) -> Resul
         let at = pos + (i * SECTOR) as u64;
         match src.read_exact_at(at, sector) {
             Ok(()) => {}
-            Err(Error::Io(_)) => {
+            Err(e) if e.is_bad_read() => {
                 sector.fill(0);
                 lost.push(at);
             }

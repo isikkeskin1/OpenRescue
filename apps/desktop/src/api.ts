@@ -19,7 +19,7 @@ export interface Plan {
 }
 
 export interface Volume {
-  root: string; label: string; filesystem: string; kind: string; total: number; free: number;
+  root: string; label: string; filesystem: string; kind: string; total: number | null; free: number | null;
 }
 export type Target = { kind: "image"; path: string } | { kind: "volume"; root: string };
 export interface Partition {
@@ -47,13 +47,16 @@ export type Preview =
   | { kind: "fields"; fields: [string, string][] }
   | { kind: "none"; reason: string };
 
+export interface Failed { name: string; reason: string }
 export interface JobStatus {
   state: "running" | "done" | "failed" | "cancelled";
   stage: string; done: number; total: number | null; bytes: boolean;
   error: { code: string; message: string } | null;
   session: number | null;
+  /** Things that did not work. Always shown in full view. */
+  problems: string[];
   warnings: string[];
-  export: { saved: number; dest: string; failed: { name: string; reason: string }[] } | null;
+  export: { saved: number; dest: string; failed: Failed[]; problems: Failed[] } | null;
 }
 export interface BackupInfo {
   path: string; device_name: string | null; product_type: string | null; os_version: string | null;
@@ -77,6 +80,8 @@ export interface Api {
   query(session: number, query: Query): Promise<ResultPage>;
   matchIds(session: number, query: Query): Promise<string[]>;
   preview(session: number, id: string): Promise<Preview>;
+  /** Rejects when the folder is refused; text is a warning about it. */
+  checkSaving(session: number | null, target: Target | null, dest: string): Promise<string | null>;
   exportItems(session: number, ids: string[], dest: string): Promise<number>;
   closeSession(session: number): Promise<void>;
   backups(extra: string | null): Promise<BackupInfo[]>;
@@ -110,6 +115,7 @@ const native: Api = {
   query: (session, query) => invoke("query", { session, query }),
   matchIds: (session, query) => invoke("match_ids", { session, query }),
   preview: (session, id) => invoke("preview", { session, id }),
+  checkSaving: (session, target, dest) => invoke("check_saving", { session, target, dest }),
   exportItems: (session, ids, dest) => invoke("export_items", { session, ids, dest }),
   closeSession: (session) => invoke("close_session", { session }),
   backups: (extra) => invoke("backups", { extra }),

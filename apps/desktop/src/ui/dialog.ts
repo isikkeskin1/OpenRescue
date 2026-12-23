@@ -1,6 +1,21 @@
-import { LockKeyhole } from "lucide";
+import { LockKeyhole, TriangleAlert } from "lucide";
 import { t } from "../i18n";
 import { button, h, tile } from "./dom";
+
+/** True only when the first button is chosen. Escape and the second button mean no. */
+export function confirm(title: string, body: string, yes: string, no: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    let answer = false;
+    const stay = button(no, () => dlg.close(), "primary");
+    const dlg = h("dialog", { "aria-labelledby": "ask-title", "aria-describedby": "ask-body" },
+      h("form", { method: "dialog" }, tile(TriangleAlert, "amber large"), h("h2", { id: "ask-title" }, title), h("p", { id: "ask-body" }, body),
+        h("div", { class: "actions" }, button(yes, () => { answer = true; dlg.close(); }), stay)));
+    dlg.addEventListener("close", () => { dlg.remove(); resolve(answer); });
+    document.body.append(dlg);
+    dlg.showModal();
+    stay.focus();
+  });
+}
 
 export function askPassword(reason: string): Promise<string | null> {
   return new Promise((resolve) => {

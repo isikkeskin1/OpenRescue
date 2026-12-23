@@ -93,7 +93,7 @@ fn truncated_files() {
 #[test]
 fn not_a_database() {
     for junk in [vec![], vec![0; 5000], b"hello".to_vec(), vec![0xff; 70_000]] {
-        let e = analyze(&MemorySource(junk), None, &Job::new());
+        let e = analyze(&MemorySource(junk), Sidecars::default(), &Job::new());
         assert!(matches!(e, Err(Error::Invalid { .. })));
     }
 }
@@ -107,7 +107,7 @@ fn cancellation_and_limits() {
     job.cancel();
     let o = RecoverOptions::default();
     assert!(matches!(
-        recover(&db, None, &o, &job),
+        recover(&db, Sidecars::default(), &o, &job),
         Err(Error::Cancelled)
     ));
 
@@ -126,14 +126,14 @@ fn cancellation_and_limits() {
             ..o.clone()
         },
     ] {
-        let r = recover(&db, None, &o, &Job::new()).unwrap();
+        let r = recover(&db, Sidecars::default(), &o, &Job::new()).unwrap();
         assert!(r.rows.len() <= 50);
         assert_eq!(r.truncated, o.include_live);
         assert!(r.rows.iter().all(|r| r.state == RowState::Live));
     }
 
     let job = Job::new();
-    recover(&db, None, &o, &job).unwrap();
+    recover(&db, Sidecars::default(), &o, &job).unwrap();
     let p = job.progress();
     assert!(p.done > 0 && p.done <= p.total.unwrap());
 }
@@ -157,7 +157,13 @@ fn unreadable_sector() {
     let f = sample(1024, "");
     let truth = f.rows("items");
     let src = BadSector(f.files().0, 10 * 1024..11 * 1024);
-    let r = recover(&src, None, &RecoverOptions::default(), &Job::new()).unwrap();
+    let r = recover(
+        &src,
+        Sidecars::default(),
+        &RecoverOptions::default(),
+        &Job::new(),
+    )
+    .unwrap();
     assert!(r.analysis.damaged_pages.iter().any(|d| d.page == 11));
     let n = found(&r, &truth);
     assert!(n < truth.len() && n > truth.len() - 40, "{n}");
@@ -258,7 +264,7 @@ fn csv_is_safe_and_reversible() {
     assert!(text.contains("\"blob_hex\":\"3d31\""));
 }
 
-type Files = (Vec<u8>, Option<Vec<u8>>);
+type Files = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 static SEEDS: LazyLock<Vec<Files>> = LazyLock::new(|| {
     let mut v = Vec::new();
     for (size, extra) in [
@@ -274,8 +280,15 @@ static SEEDS: LazyLock<Vec<Files>> = LazyLock::new(|| {
         f.sql("INSERT INTO kv SELECT name, zeroblob(id * 7) FROM items");
         f.sql("DELETE FROM items WHERE id % 3 = 0");
         f.sql("DELETE FROM kv WHERE length(v) > 1200; DROP INDEX q");
-        v.push(f.files());
+        let (db, wal) = f.files();
+        v.push((db, wal, None));
     }
+    let f = Fixture::new("PRAGMA page_size=1024; PRAGMA cache_size=5; PRAGMA cache_spill=1");
+    f.sql(ITEMS);
+    fill(&f, "items", 1..301, 5, 20);
+    f.sql("BEGIN; UPDATE items SET name = name || ' changed'");
+    let journal = std::fs::read(f.dir.path().join("f.db-journal")).unwrap();
+    v.push((f.files().0, None, Some(journal)));
     v
 });
 
@@ -283,16 +296,16 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: std::env::var("FUZZ_CASES").map_or(250, |n| n.parse().unwrap()), failure_persistence: None, ..ProptestConfig::default() })]
     #[test]
     fn mutated_databases_never_panic(
-        which in 0usize..4,
+        which in 0usize..5,
         edits in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>(), 0usize..4), 1..40),
         cut in prop::option::of(any::<prop::sample::Index>()),
     ) {
-        let (mut db, mut wal) = SEEDS[which].clone();
+        let (mut db, mut wal, mut journal) = SEEDS[which].clone();
         for (at, b, mode) in &edits {
             // Aim half of the edits at headers, where they do most harm.
-            let size = [512, 1024, 1024, 4096][which];
-            let target = match (&mut wal, mode) {
-                (Some(w), 3) => w,
+            let size = [512, 1024, 1024, 4096, 1024][which];
+            let target = match (wal.as_mut().or(journal.as_mut()), mode) {
+                (Some(w), 1 | 3) => w,
                 _ => &mut db,
             };
             let mut i = at.index(target.len());
@@ -307,7 +320,52 @@ proptest! {
         }
         let t = Instant::now();
         let wal = wal.map(MemorySource);
-        let _ = recover(&MemorySource(db), wal.as_ref().map(|w| w as _), &RecoverOptions::default(), &Job::new());
+        let journal = journal.map(MemorySource);
+        let sidecars = Sidecars { wal: wal.as_ref().map(|w| w as _), journal: journal.as_ref().map(|j| j as _) };
+        let _ = recover(&MemorySource(db), sidecars, &RecoverOptions::default(), &Job::new());
         prop_assert!(t.elapsed() < Duration::from_secs(10));
     }
+}
+
+#[test]
+fn large_defaults_count_towards_the_limit() {
+    let f = Fixture::new("");
+    f.sql("CREATE TABLE t(a); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5000) INSERT INTO t SELECT i FROM n");
+    f.sql(&format!(
+        "ALTER TABLE t ADD COLUMN b TEXT DEFAULT '{}'",
+        "x".repeat(100_000)
+    ));
+    let o = RecoverOptions {
+        max_bytes: 8 << 20,
+        ..RecoverOptions::default()
+    };
+    let db = MemorySource(f.files().0);
+    let r = recover(&db, Sidecars::default(), &o, &Job::new()).unwrap();
+    assert!(r.truncated);
+    let held: usize = r
+        .rows
+        .iter()
+        .flat_map(|r| &r.values)
+        .map(|v| if let Value::Text(s) = v { s.len() } else { 0 })
+        .sum();
+    assert!(held > 1 << 20 && held <= 8 << 20, "{held}");
+    assert!(r.rows.iter().all(|r| r.state == RowState::Live));
+}
+
+#[test]
+fn long_key_lists_parse_quickly() {
+    // 30,000 columns, each named in the key and most of them named again.
+    let names: Vec<String> = (0..30_000).map(|i| format!("c{i}")).collect();
+    let list = names.join(",");
+    let sql = format!("CREATE TABLE wide({list}, PRIMARY KEY({list},{list},{list}))");
+    let f = Fixture::new("");
+    f.sql("CREATE TABLE wide(a); PRAGMA writable_schema=ON");
+    f.con
+        .execute("UPDATE sqlite_schema SET sql=? WHERE name='wide'", [&sql])
+        .unwrap();
+    let t = Instant::now();
+    let a = analyze(&MemorySource(f.files().0), Sidecars::default(), &Job::new()).unwrap();
+    println!("long key list: {:?}", t.elapsed());
+    assert_eq!(a.tables[1].columns.len(), 30_000);
+    assert!(t.elapsed() < Duration::from_secs(5));
 }

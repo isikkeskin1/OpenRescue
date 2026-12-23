@@ -317,22 +317,6 @@ fn hostile_ids_and_paths_stay_inside_the_backup_and_destination() {
     assert_eq!(b.verify(&Job::new()).unwrap().inconsistent_ids, 1);
 }
 
-fn link_dir(target: &Path, link: &Path) {
-    #[cfg(windows)]
-    {
-        // A junction needs no privilege, unlike a symbolic link.
-        let run = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
-            .output()
-            .unwrap();
-        assert!(run.status.success());
-    }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target, link).unwrap();
-}
-
 #[test]
 fn links_out_of_the_backup_are_not_followed() {
     let f = Fixture::plain();
@@ -614,6 +598,77 @@ fn messages_with_write_ahead_log_and_attachment() {
     }
 }
 
+#[test]
+fn a_file_without_its_key_is_an_error_and_not_ciphertext() {
+    for lost in [&["EncryptionKey"][..], &["EncryptionKey", "Size"]] {
+        let f = Fixture::encrypted();
+        let file = &f.files[2];
+        f.edit_encrypted_index(|db| {
+            let mut blob: Vec<u8> = db
+                .query_row(
+                    "SELECT file FROM Files WHERE fileID = ?1",
+                    [id(file)],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            for name in lost {
+                let at = blob
+                    .windows(name.len())
+                    .position(|w| w == name.as_bytes())
+                    .unwrap();
+                blob[at] = b'x';
+            }
+            db.execute(
+                "UPDATE Files SET file = ?1 WHERE fileID = ?2",
+                (blob, id(file)),
+            )
+            .unwrap();
+        });
+        let b = open(&f);
+        let out = tempfile::tempdir().unwrap();
+        let to = Exporter::new(out.path(), &[]).unwrap();
+        for e in [
+            b.read_file(&id(file), &Job::new()).unwrap_err(),
+            b.extract(&id(file), &to, &Job::new()).unwrap_err(),
+        ] {
+            assert!(matches!(e, BackupError::Damaged(_)));
+            assert!(e.to_string().contains("key of this file is missing"), "{e}");
+        }
+        assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
+        // The file on disk is fine, so its size is not what is wrong.
+        assert_eq!(b.verify(&Job::new()).unwrap().size_mismatch_count, 0);
+        assert!(
+            b.files(&FileFilter::default())
+                .unwrap()
+                .iter()
+                .all(|x| x.encrypted)
+        );
+        assert_eq!(
+            b.read_file(&id(&f.files[0]), &Job::new()).unwrap().0,
+            f.files[0].2
+        );
+    }
+}
+
+/// Without limits this 1 MB database needed 477 MB for 500 messages.
+#[test]
+fn one_long_address_is_not_repeated_for_every_message() {
+    let m = parsed(
+        "CREATE TABLE handle (id TEXT);
+         INSERT INTO handle VALUES (printf('%.*c', 1000000, 'x')), ('+15550100');
+         CREATE TABLE message (text TEXT, handle_id INTEGER);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+         INSERT INTO message SELECT 'hi', 1 + i % 2 FROM n;",
+        parse_messages,
+    )
+    .unwrap();
+    assert_eq!(m.messages.len(), 500);
+    assert!(m.messages.iter().all(|m| m.text.as_deref() == Some("hi")));
+    let handles: HashSet<_> = m.messages.iter().map(|m| m.handle.as_deref()).collect();
+    assert_eq!(handles, HashSet::from([None, Some("+15550100")]));
+    assert!(m.warnings[0].contains("left out"), "{:?}", m.warnings);
+}
+
 fn parsed<T>(sql: &str, read: impl Fn(&Path, &Job) -> Result<T>) -> Result<T> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("copy.db");
@@ -730,6 +785,74 @@ fn notes() {
         n.warnings.len(),
         1,
         "one note is broken, the locked one is not"
+    );
+}
+
+/// Without limits 15 notes of 32 MB each needed 489 MB.
+#[test]
+fn compressed_notes_share_a_budget() {
+    use std::io::Write;
+    fn put(field: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![field << 3 | 2];
+        let mut n = body.len();
+        while n > 127 {
+            out.push(n as u8 | 128);
+            n >>= 7;
+        }
+        out.push(n as u8);
+        out.extend(body);
+        out
+    }
+    let zipped = |len: usize| {
+        let body = put(2, &put(3, &put(2, &vec![b'x'; len])));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&body).unwrap();
+        gz.finish().unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copy.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE ZICCLOUDSYNCINGOBJECT (ZNOTEDATA INTEGER, ZTITLE1 TEXT);
+         CREATE TABLE ZICNOTEDATA (ZDATA BLOB);",
+    )
+    .unwrap();
+    let (large, bomb) = (zipped(15_000_000), zipped(32_000_000));
+    // Four large notes fit, two do not, one is a bomb, and a short one still fits.
+    for data in [
+        &large,
+        &large,
+        &large,
+        &large,
+        &large,
+        &large,
+        &bomb,
+        &zipped(5),
+    ] {
+        db.execute("INSERT INTO ZICNOTEDATA VALUES (?1)", [data])
+            .unwrap();
+        let sql = "INSERT INTO ZICCLOUDSYNCINGOBJECT VALUES (last_insert_rowid(), 'title')";
+        db.execute(sql, []).unwrap();
+    }
+    db.close().unwrap();
+    let n = parse_notes(&path, &Job::new()).unwrap();
+    let lengths: Vec<_> = n
+        .items
+        .iter()
+        .map(|n| n.text.as_ref().map(String::len))
+        .collect();
+    let l = Some(15_000_000);
+    assert_eq!(lengths, [l, l, l, l, None, None, None, Some(5)]);
+    assert!(n.items.iter().all(|n| n.title.is_some()));
+    assert!(
+        n.warnings[0].starts_with("2 texts were left out"),
+        "{:?}",
+        n.warnings
+    );
+    assert!(
+        n.warnings[1].contains("1 notes could not be read"),
+        "{:?}",
+        n.warnings
     );
 }
 

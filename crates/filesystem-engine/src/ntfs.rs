@@ -15,6 +15,10 @@ const MAX_DEPTH: usize = 512;
 const MAX_VCN: u64 = 1 << 41;
 /// Windows limits an attribute list to 256 KiB.
 const MAX_LIST: u64 = 1 << 20;
+/// A sparse file may be larger than its volume. Past this many times the size
+/// of the source, a hole is taken for damage, as exporting it would only fill
+/// the destination with zeros.
+const MAX_HOLES: u64 = 64;
 const COMPRESSED: u16 = 0x00FF;
 const ENCRYPTED: u16 = 0x4000;
 
@@ -834,6 +838,17 @@ impl Ntfs<'_> {
             } else {
                 (extents, got)
             };
+            let limit = self.src.len().saturating_mul(MAX_HOLES);
+            let (extents, kept) = limit_holes(extents, limit);
+            if kept < got {
+                j.notes.push(
+                    "It claims a gap far larger than this source, which is probably damage; the \
+                     file is cut off there."
+                        .into(),
+                );
+            }
+            let got = kept;
+            let only_holes = full > 0 && runs.iter().all(|r| r.lcn.is_none());
             if init < full {
                 j.notes.push(format!(
                     "Only the first {init} bytes were ever written; the rest reads as zeros."
@@ -854,13 +869,6 @@ impl Ntfs<'_> {
                 // The layout is known exactly, but nothing proves the space
                 // was not used and freed again in between.
                 j.confidence = j.confidence.min(Confidence::Medium);
-                if full > 0 {
-                    j.notes.push(
-                        "Its exact location is recorded and that space is not in use now. It \
-                         could still have been reused for a while in between."
-                            .into(),
-                    );
-                }
                 let (mut need, mut used) = (0, 0);
                 for e in &extents {
                     let Some(o) = e.offset else { continue };
@@ -876,7 +884,6 @@ impl Ntfs<'_> {
                     } else {
                         Integrity::Partial
                     };
-                    j.notes.pop();
                     j.notes.push(format!(
                         "{used} of the {need} clusters it needs now belong to other files, so \
                          that part of the content is not the original."
@@ -884,7 +891,12 @@ impl Ntfs<'_> {
                 }
                 if bitmap.is_none() {
                     j.confidence = Confidence::Low;
-                    j.notes.pop();
+                } else if used == 0 && need > 0 {
+                    j.notes.push(
+                        "Its exact location is recorded and that space is not in use now. It \
+                         could still have been reused for a while in between."
+                            .into(),
+                    );
                 }
                 if starts_blank(self.src, &extents) {
                     j.confidence = Confidence::Low;
@@ -902,6 +914,12 @@ impl Ntfs<'_> {
                 }
                 j.notes
                     .push(format!("Only {got} of {full} bytes could be located."));
+            }
+            if only_holes {
+                j.confidence = Confidence::Low;
+                j.integrity = Integrity::Partial;
+                j.notes
+                    .push("None of its content was ever stored; it would be only zeros.".into());
             }
             size = if got == 0 { full } else { got };
             content = if size == 0 {

@@ -137,6 +137,9 @@ fn run(
     if live {
         eprint!("\r\x1b[K");
     }
+    for p in &status.problems {
+        eprintln!("problem: {}", clean(p));
+    }
     for w in &status.warnings {
         eprintln!("note: {}", clean(w));
     }
@@ -178,8 +181,9 @@ fn show(sessions: &Sessions, id: u64, out: Output, as_json: bool) -> Result<bool
     };
     let Some(dest) = out.save else {
         let mut all = Vec::new();
+        let view = query::View::new(s.items(), &q);
         loop {
-            let page = query::run(s.items(), &q);
+            let page = view.page(s.items(), q.offset, q.limit);
             q.offset += page.items.len();
             let end = page.items.is_empty();
             if as_json {
@@ -207,6 +211,9 @@ fn show(sessions: &Sessions, id: u64, out: Output, as_json: bool) -> Result<bool
         return Ok(true);
     };
     let picks = app_service::session::parse_picks(&query::ids(s.items(), &q), s.items().len())?;
+    if let Some(note) = storage::check_saving(s.volumes(), &dest)? {
+        eprintln!("note: {note}");
+    }
     let status = run(sessions, move |ctx| {
         Ok(app_service::Outcome {
             export: Some(s.export(&picks, &dest, ctx)?),
@@ -217,12 +224,19 @@ fn show(sessions: &Sessions, id: u64, out: Output, as_json: bool) -> Result<bool
     for f in &done.failed {
         eprintln!("not saved: {}: {}", clean(&f.name), clean(&f.reason));
     }
+    for p in &done.problems {
+        eprintln!(
+            "saved with a problem: {}: {}",
+            clean(&p.name),
+            clean(&p.reason)
+        );
+    }
     if as_json {
         json(&done)?;
     } else {
         eprintln!("{} saved, {} not saved", done.saved, done.failed.len());
     }
-    Ok(done.failed.is_empty())
+    Ok(done.failed.is_empty() && done.problems.is_empty())
 }
 
 fn open_backup(sessions: &Sessions, folder: &Path, stdin: bool) -> Result<u64> {
@@ -268,7 +282,7 @@ fn execute(cli: Cli) -> Result<bool> {
                         "{:<4} {:<8} {:>16} {}",
                         v.root,
                         v.filesystem,
-                        v.total,
+                        v.total.map_or("unreadable".into(), |n| n.to_string()),
                         clean(&v.label)
                     ))?;
                 }
@@ -310,12 +324,20 @@ fn execute(cli: Cli) -> Result<bool> {
             };
             let t = target(&source);
             let s = run(&sessions, move |ctx| storage::scan(&t, options, ctx))?;
-            return show(&sessions, session(s)?, out, cli.json);
+            let whole = s.problems.is_empty();
+            return Ok(show(&sessions, session(s)?, out, cli.json)? && whole);
         }
         Command::Image { source, file } => {
             let t = target(&source);
-            run(&sessions, move |ctx| storage::image(&t, &file, ctx))?;
-            eprintln!("The image was saved and verified.");
+            if let Some(note) = storage::check_saving(&storage::source_volumes(&t), &file)? {
+                eprintln!("note: {note}");
+            }
+            let s = run(&sessions, move |ctx| storage::image(&t, &file, ctx))?;
+            if !s.problems.is_empty() {
+                eprintln!("The image was saved, without the areas that could not be read.");
+                return Ok(false);
+            }
+            eprintln!("The image was saved and compared with what was read from the drive.");
         }
         Command::Backups { folder } => {
             let list = backup::discover(folder);
@@ -367,6 +389,7 @@ fn execute(cli: Cli) -> Result<bool> {
 
 /// 0: done. 1: could not be done. 2: wrong usage. 3: finished with problems.
 fn main() -> ExitCode {
+    backup::remove_stale_copies();
     match execute(Cli::parse()) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(3),

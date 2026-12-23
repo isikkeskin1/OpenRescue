@@ -203,6 +203,22 @@ impl ExFatVolume {
         let at = self.files[file].0[1] + 20;
         self.data[at] ^= 0x15;
     }
+    /// Changes a file's recorded size and renews the entry's checksum.
+    pub fn claim_size(&mut self, file: usize, size: u64) {
+        let slots = self.files[file].0.clone();
+        put(&mut self.data, slots[1] + 24, &size.to_le_bytes());
+        let flat: Vec<u8> = slots
+            .iter()
+            .flat_map(|s| self.data[*s..*s + 32].to_vec())
+            .collect();
+        put(&mut self.data, slots[0] + 2, &set_sum(&flat).to_le_bytes());
+    }
+    pub fn root(&self) -> Vec<u32> {
+        self.dirs[0].clone()
+    }
+    pub fn set_link(&mut self, c: u32, to: u32) {
+        self.link(c, to);
+    }
     pub fn forget_links(&mut self, file: usize) {
         for c in self.files[file].1.clone() {
             self.link(c, 0);

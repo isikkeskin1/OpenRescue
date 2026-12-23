@@ -85,6 +85,18 @@ pub struct WalInfo {
     pub stale_frames: u64,
 }
 
+/// What a rollback journal beside the database did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalInfo {
+    /// The journal described an unfinished transaction, and rows are given as
+    /// they were before it. This is what SQLite would do on opening.
+    pub rolled_back: bool,
+    pub pages_restored: u64,
+    /// False when the journal could not be used in full, so the current state
+    /// of the database is in doubt.
+    pub reliable: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Likelihood {
@@ -120,6 +132,8 @@ pub struct Analysis {
     pub tables: Vec<TableInfo>,
     pub damaged_pages: Vec<DamagedPage>,
     pub wal: Option<WalInfo>,
+    /// `None` when no journal was given or it is empty, as after a commit.
+    pub journal: Option<JournalInfo>,
     pub outlook: Outlook,
     pub warnings: Vec<String>,
 }
@@ -160,6 +174,9 @@ pub enum FoundIn {
     BeyondEnd,
     /// The main file's copy of a page that the WAL has replaced.
     ReplacedPage,
+    /// The main file's copy of a page that an unfinished transaction wrote and
+    /// the rollback journal has undone.
+    UncommittedPage,
     WalFrame {
         /// Zero-based position in the WAL.
         frame: u64,
@@ -195,6 +212,16 @@ pub struct RecoveredRow {
     pub page: u32,
     pub confidence: Confidence,
     pub notes: Vec<String>,
+}
+
+/// Files SQLite keeps beside a database. Leaving one out when it exists can
+/// make old or uncommitted content look current.
+#[derive(Clone, Copy, Default)]
+pub struct Sidecars<'a> {
+    /// `<database>-wal`
+    pub wal: Option<&'a dyn rescue_core::Source>,
+    /// `<database>-journal`
+    pub journal: Option<&'a dyn rescue_core::Source>,
 }
 
 #[derive(Debug, Clone)]

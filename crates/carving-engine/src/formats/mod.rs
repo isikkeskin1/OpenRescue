@@ -25,15 +25,27 @@ pub(crate) struct Found {
 }
 
 impl Found {
-    fn whole(kind: Kind, len: u64, confidence: Confidence) -> Self {
+    /// Complete by its structure. Nothing has confirmed the content itself.
+    fn whole(kind: Kind, len: u64) -> Self {
         Self {
             kind,
             len,
             skip: len,
-            integrity: Integrity::Valid,
-            confidence,
+            integrity: Integrity::Unchecked,
+            confidence: Confidence::Medium,
             note: None,
         }
+    }
+    /// Checksums in the file match its content.
+    fn proven(mut self, confidence: Confidence) -> Self {
+        self.integrity = Integrity::Valid;
+        self.confidence = confidence;
+        self
+    }
+    /// Only the first `n` bytes were looked at, so search the rest as well.
+    fn checked(mut self, n: u64) -> Self {
+        self.skip = n.min(self.len);
+        self
     }
     fn cut(kind: Kind, len: u64, skip: u64) -> Self {
         Self {

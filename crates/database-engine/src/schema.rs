@@ -1,5 +1,7 @@
 //! Just enough SQL to learn how a table's rows are stored.
 
+use std::collections::HashMap;
+
 use crate::{Affinity, ColumnInfo, TableInfo, Value};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -173,8 +175,15 @@ fn literal(t: &[Tok], a: Affinity) -> Option<Value> {
     }
 }
 
+/// Tokens cost many times the text they came from.
+const MAX_SQL: usize = 4 << 20;
+const MAX_COLUMNS: usize = 32_767;
+
 /// `None` when the statement is not an ordinary CREATE TABLE we understand.
 pub fn parse_table(name: &str, root_page: u32, sql: &str) -> Option<TableInfo> {
+    if sql.len() > MAX_SQL {
+        return None;
+    }
     let t = tokens(sql);
     let mut i = t.iter().position(|k| k.is("TABLE"))?;
     if !t.first()?.is("CREATE") || t[..i].iter().any(|k| k.is("VIRTUAL")) {
@@ -252,6 +261,7 @@ pub fn parse_table(name: &str, root_page: u32, sql: &str) -> Option<TableInfo> {
             virtual_generated: false,
             default: Some(Value::Null),
         };
+        let is_stored = item.iter().any(|k| k.is("STORED"));
         while j < item.len() {
             let next = item.get(j + 1);
             if item[j].is("PRIMARY") {
@@ -265,21 +275,30 @@ pub fn parse_table(name: &str, root_page: u32, sql: &str) -> Option<TableInfo> {
                 c.default = literal(&item[j + 1..], affinity);
                 j += 1;
             } else if item[j].is("AS") {
-                c.virtual_generated = !item[j..].iter().any(|k| k.is("STORED"));
+                c.virtual_generated = !is_stored;
             }
             j = skip(item, j);
         }
         columns.push(c);
+        if columns.len() > MAX_COLUMNS {
+            return None;
+        }
     }
-    if columns.is_empty() || columns.len() > 32_767 {
+    if columns.is_empty() {
         return None;
     }
 
-    let find = |n: &String| columns.iter().position(|c| c.name.eq_ignore_ascii_case(n));
+    // Key lists can be as long as the column list, so names are looked up, not
+    // searched for.
+    let mut by_name = HashMap::new();
+    for (n, c) in columns.iter().enumerate() {
+        by_name.entry(c.name.to_ascii_lowercase()).or_insert(n);
+    }
+    let mut stored = vec![false; columns.len()];
     let mut key_at = Vec::new();
     for k in &key {
-        let k = find(k)?;
-        if !key_at.contains(&k) {
+        let k = *by_name.get(&k.to_ascii_lowercase())?;
+        if !std::mem::replace(&mut stored[k], true) {
             key_at.push(k);
         }
     }
@@ -298,9 +317,8 @@ pub fn parse_table(name: &str, root_page: u32, sql: &str) -> Option<TableInfo> {
         let c = &mut columns[k];
         c.rowid_alias = !alias_blocked && c.declared_type.eq_ignore_ascii_case("INTEGER");
     }
-    let mut stored = vec![false; columns.len()];
-    for &k in &storage_order {
-        stored[k] = true;
+    if !without_rowid {
+        stored.fill(false);
     }
     for (n, c) in columns.iter().enumerate() {
         if !stored[n] && !c.virtual_generated {

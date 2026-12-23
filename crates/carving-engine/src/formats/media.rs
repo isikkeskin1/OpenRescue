@@ -3,7 +3,6 @@
 use super::Found;
 use crate::Kind;
 use crate::reader::Reader;
-use rescue_core::{Confidence, Integrity};
 
 pub(super) fn riff(r: &mut Reader, start: u64) -> Option<Found> {
     let head = r.array::<12>(start)?;
@@ -73,7 +72,7 @@ pub(super) fn riff(r: &mut Reader, start: u64) -> Option<Found> {
         end += 8 + n + (n & 1);
     }
     Some(
-        Found::whole(kind, end.min(r.len) - start, Confidence::Medium)
+        Found::whole(kind, end.min(r.len) - start)
             .note("Chunk layout was checked; the media data has no checksum."),
     )
 }
@@ -145,9 +144,8 @@ pub(super) fn mp3(r: &mut Reader, start: u64) -> Option<Found> {
     if cut {
         return Some(Found::cut(Kind::Mp3, len, len));
     }
-    Some(Found {
-        integrity: Integrity::Unchecked,
-        ..Found::whole(Kind::Mp3, len, Confidence::Medium)
-            .note("MP3 does not record its length, so a shortened file cannot be detected.")
-    })
+    Some(
+        Found::whole(Kind::Mp3, len)
+            .note("MP3 does not record its length, so a shortened file cannot be detected."),
+    )
 }

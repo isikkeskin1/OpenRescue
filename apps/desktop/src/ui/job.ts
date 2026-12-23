@@ -1,6 +1,7 @@
 import { api, errorCode, errorText, type JobStatus } from "../api";
 import { bytes, count, t } from "../i18n";
 import { button, fill, h } from "./dom";
+import { working } from "./leave";
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const R = 52;
@@ -31,14 +32,20 @@ export async function runJob(host: HTMLElement, start: Promise<number>): Promise
   const amount = h("span", { class: "num" });
   const meter = h("div", { class: "ring-wrap", role: "progressbar", "aria-label": t("Progress"), "aria-valuemin": "0", "aria-valuemax": "100" }, svg, percent);
   let id: number | null = null;
-  const stop = button(t("Cancel"), () => {
+  let cancelled = false;
+  // Also works before the native side has answered with a number.
+  const cancel = () => {
+    cancelled = true;
     stop.disabled = true;
     stop.textContent = t("Cancelling");
     if (id !== null) void api.cancel(id);
-  });
+  };
+  const stop = button(t("Cancel"), cancel);
+  const ended = working(cancel);
   fill(host, h("section", { class: "job glass" }, meter, h("div", { class: "job-text" }, stage, amount), stop));
   try {
     id = await start;
+    if (cancelled) void api.cancel(id);
     for (;;) {
       const s = await api.job(id);
       if (s.state !== "running") {
@@ -60,8 +67,10 @@ export async function runJob(host: HTMLElement, start: Promise<number>): Promise
   } catch (e) {
     fill(host);
     return {
-      state: "failed", stage: "", done: 0, total: null, bytes: false, session: null, warnings: [], export: null,
+      state: "failed", stage: "", done: 0, total: null, bytes: false, session: null, problems: [], warnings: [], export: null,
       error: { code: errorCode(e), message: errorText(e) },
     };
+  } finally {
+    ended();
   }
 }

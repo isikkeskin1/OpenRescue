@@ -1,5 +1,6 @@
 import { ArrowLeft, CircleAlert, Info, TriangleAlert, createElement, type IconNode } from "lucide";
 import { t } from "../i18n";
+import { leaving } from "./leave";
 
 export type Child = Node | string | null | undefined | false;
 type Props = Record<string, unknown>;
@@ -79,7 +80,7 @@ export function header(title: string, sub: string, ...actions: Child[]): HTMLEle
 }
 /** Title bar for a step inside a page, with a way back. */
 export function subhead(title: string, sub: string, back: () => void, ...actions: Child[]): HTMLElement {
-  return h("header", { class: "subhead" }, iconButton(t("Back"), ArrowLeft, back),
+  return h("header", { class: "subhead" }, iconButton(t("Back"), ArrowLeft, () => leaving(back)),
     h("div", {}, h("h1", { tabindex: "-1" }, h("bdi", {}, title)), sub && h("p", {}, h("bdi", {}, sub))),
     h("div", { class: "actions" }, ...actions));
 }

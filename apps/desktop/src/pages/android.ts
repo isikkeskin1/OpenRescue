@@ -3,6 +3,7 @@ import { api, errorText, type AdbDevice, type AdbStatus, type RemoteEntry } from
 import { bytes, count, date, t } from "../i18n";
 import { button, empty, fill, group, h, header, icon, iconButton, list, loading, notice, row, rows, subhead, tile } from "../ui/dom";
 import { runJob } from "../ui/job";
+import { leaving } from "../ui/leave";
 import type { PageHost } from "../main";
 
 const ROOT = "/sdcard";
@@ -76,7 +77,7 @@ export function androidPage(_host: PageHost): HTMLElement {
     const crumbs = h("nav", { class: "crumbs", "aria-label": t("Folder") },
       ...[t("Shared storage"), ...parts].flatMap((name, i) => {
         const to = [ROOT, ...parts.slice(0, i)].join("/");
-        return [i > 0 && icon(ChevronRight, 14), i === parts.length ? h("strong", {}, h("bdi", {}, name)) : h("button", { type: "button", onclick: () => void browse(d, to) }, h("bdi", {}, name))];
+        return [i > 0 && icon(ChevronRight, 14), i === parts.length ? h("strong", {}, h("bdi", {}, name)) : h("button", { type: "button", onclick: () => leaving(() => void browse(d, to)) }, h("bdi", {}, name))];
       }));
     fill(page, subhead(d.model, "", () => void start(), info, push, pull), facts, crumbs, area, files);
     async function refill(): Promise<void> {
@@ -90,7 +91,7 @@ export function androidPage(_host: PageHost): HTMLElement {
       box.checked = chosen.has(e.path);
       box.addEventListener("change", () => { if (box.checked) chosen.add(e.path); else chosen.delete(e.path); pull.disabled = !chosen.size; });
       return h("div", { class: "row file" }, box, tile(e.dir ? Folder : File, e.dir ? "blue" : ""),
-        e.dir ? h("button", { type: "button", class: "link", onclick: () => void browse(d, e.path) }, h("bdi", {}, e.name)) : h("bdi", { class: "link" }, e.name),
+        e.dir ? h("button", { type: "button", class: "link", onclick: () => leaving(() => void browse(d, e.path)) }, h("bdi", {}, e.name)) : h("bdi", { class: "link" }, e.name),
         h("span", { class: "num" }, e.dir ? "" : bytes(e.size)), h("span", { class: "num" }, date(e.modified)));
     }
     await refill();

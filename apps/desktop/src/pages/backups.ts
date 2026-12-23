@@ -4,6 +4,7 @@ import { date, t } from "../i18n";
 import { button, empty, fill, group, h, header, iconButton, limits, list, loading, notice, row, rows, subhead } from "../ui/dom";
 import { askPassword } from "../ui/dialog";
 import { runJob } from "../ui/job";
+import { leaving } from "../ui/leave";
 import { resultsView } from "../ui/results";
 import type { PageHost } from "../main";
 
@@ -15,7 +16,7 @@ export function backupsPage(host: PageHost): HTMLElement {
     if (folder) void start(folder);
   }
   async function start(extra: string | null = null): Promise<void> {
-    host.setSession(null);
+    host.free();
     const content = h("div", { class: "stack" }, loading(t("Looking for backups")));
     fill(page, header(t("iPhone and iPad backups"), t("Open a backup and save what is inside. The backup is not changed."),
       iconButton(t("Refresh"), RefreshCw, () => void start()), button(t("Open backup folder"), () => void pick(), "plain", {}, FolderOpen)), content);
@@ -66,22 +67,27 @@ export function backupsPage(host: PageHost): HTMLElement {
     }
   }
   function opened(session: number, name: string, warnings: string[]): void {
-    host.setSession(session);
+    host.keep(session);
     const view = h("div", { class: "stack" }, resultsView(session));
     const tabs: [string, "files" | "messages" | "contacts" | "calls" | "notes"][] = [
       [t("Files"), "files"], [t("Messages"), "messages"], [t("Contacts"), "contacts"], [t("Calls"), "calls"], [t("Notes"), "notes"]];
     let records: number | null = null;
-    const buttons = tabs.map(([text, id]) => h("button", { type: "button", "aria-pressed": String(id === "files"), onclick: () => void show(id) }, text));
+    const buttons = tabs.map(([text, id]) => h("button", { type: "button", "aria-pressed": String(id === "files"), onclick: () => leaving(() => void show(id)) }, text));
     async function show(id: (typeof tabs)[number][1]): Promise<void> {
       buttons.forEach((b, i) => { b.setAttribute("aria-pressed", String(tabs[i]![1] === id)); b.disabled = true; });
-      if (records !== null) void api.closeSession(records);
+      if (records !== null) host.free(records);
       records = null;
       if (id === "files") fill(view, resultsView(session));
       else {
         const s = await runJob(view, api.backupRecords(session, id));
+        if (!view.isConnected) {
+          if (s.session !== null) void api.closeSession(s.session);
+          return;
+        }
         if (s.session === null) fill(view, notice("info", t("These records are not available"), s.error?.message));
         else {
           records = s.session;
+          host.keep(records);
           fill(view, limits(t("Worth knowing"), s.warnings), resultsView(s.session, { exportTitle: t("Save as a table") }));
         }
       }

@@ -8,12 +8,15 @@ import { homePage } from "./pages/home";
 import { applyTheme, savedTheme, settingsPage } from "./pages/settings";
 import { storagePage } from "./pages/storage";
 import { h, icon, iconButton } from "./ui/dom";
+import { leaving } from "./ui/leave";
 import { logo } from "./ui/logo";
 import "./style.css";
 
 export interface PageHost {
-  /** Hands a session to the shell, which frees it when the page is left. */
-  setSession(id: number | null): void;
+  /** Hands results to the shell, which frees them when the page is left. */
+  keep(session: number): void;
+  /** Frees one set of results, or all of them. */
+  free(session?: number): void;
 }
 
 const nav: [Page, string, IconNode][] = [
@@ -22,18 +25,18 @@ const nav: [Page, string, IconNode][] = [
 ];
 
 export function mount(root: HTMLElement): void {
-  let session: number | null = null;
+  const open = new Set<number>();
   const host: PageHost = {
-    setSession(id) {
-      if (session !== null && session !== id) void api.closeSession(session);
-      session = id;
+    keep: (id) => { open.add(id); },
+    free(id) {
+      for (const s of id === undefined ? [...open] : [id]) if (open.delete(s)) void api.closeSession(s);
     },
   };
   const view = h("main", { id: "main" });
   const links = nav.map(([page, text, glyph]) =>
-    h("button", { type: "button", class: `nav-${page}`, onclick: () => go(page) }, icon(glyph), h("span", {}, t(text))));
+    h("button", { type: "button", class: `nav-${page}`, onclick: () => leaving(() => go(page)) }, icon(glyph), h("span", {}, t(text))));
   function go(page: Page, focus = true): void {
-    host.setSession(null);
+    host.free();
     links.forEach((l, i) => {
       if (nav[i]![0] === page) l.setAttribute("aria-current", "page");
       else l.removeAttribute("aria-current");
@@ -52,7 +55,7 @@ export function mount(root: HTMLElement): void {
       h("div", { class: "window-controls" },
         iconButton(t("Minimize"), Minus, () => void windowControls.minimize()),
         iconButton(t("Maximize"), Square, () => void windowControls.toggleMaximize()),
-        iconButton(t("Close"), X, () => void windowControls.close(), { class: "icon-btn close" }))),
+        iconButton(t("Close"), X, () => leaving(() => void windowControls.close()), { class: "icon-btn close" }))),
     h("nav", { class: "sidebar", "aria-label": t("Main") }, ...links), view);
   go("home", false);
 }

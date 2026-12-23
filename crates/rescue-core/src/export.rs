@@ -3,7 +3,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 const CHUNK: usize = 1 << 20;
 
@@ -177,11 +177,53 @@ pub fn check_destination(dest: &Path, source_volumes: &[PathBuf]) -> Result<Path
         .ok_or_else(|| Error::Unsupported("the destination drive does not exist".into()))?
         .canonicalize()?;
     for vol in source_volumes {
-        if base.starts_with(vol.canonicalize()?) {
+        let same = match (vol.canonicalize(), drive(&base), drive(vol)) {
+            (Ok(v), ..) if base.starts_with(&v) => true,
+            // Windows cannot open the root of a drive it does not recognise.
+            (_, Some(a), Some(b)) if is_root(vol) => a == b,
+            (Ok(_), ..) => false,
+            (Err(e), ..) => return Err(e.into()),
+        };
+        // A shared folder of this computer can be on any of its drives.
+        if same || is_local_share(&base) {
             return Err(Error::DestinationOnSource(dest.to_path_buf()));
         }
     }
     Ok(base)
+}
+
+fn prefix(p: &Path) -> Option<Prefix<'_>> {
+    match p.components().next()? {
+        Component::Prefix(p) => Some(p.kind()),
+        _ => None,
+    }
+}
+
+fn drive(p: &Path) -> Option<u8> {
+    match prefix(p)? {
+        Prefix::Disk(l) | Prefix::VerbatimDisk(l) => Some(l.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+fn is_root(p: &Path) -> bool {
+    p.parent().is_none()
+}
+
+/// Covers the names a computer has for itself without a network lookup. Another
+/// alias or address of this computer is not recognised.
+fn is_local_share(p: &Path) -> bool {
+    let Some(Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _)) = prefix(p) else {
+        return false;
+    };
+    let server = server.to_string_lossy().to_ascii_lowercase();
+    let own = std::env::var("COMPUTERNAME").unwrap_or_default();
+    server == "localhost"
+        || server == "."
+        || server.starts_with("127.")
+        || server == "::1"
+        || server.ends_with(".ipv6-literal.net")
+        || (!own.is_empty() && server.split('.').next() == Some(&own.to_ascii_lowercase()))
 }
 
 fn hash_file(path: &Path, job: &Job) -> Result<String> {
@@ -259,6 +301,27 @@ pub fn sanitize_component(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_source_volume_is_recognised_by_other_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().canonicalize().unwrap();
+        let letter = drive(&here).unwrap() as char;
+        let source = [PathBuf::from(format!("{letter}:\\"))];
+        assert!(check_destination(dir.path(), &source).is_err());
+        assert!(is_local_share(Path::new(r"\\localhost\C$\x")));
+        assert!(is_local_share(Path::new(r"\\?\UNC\127.0.0.1\C$\x")));
+        assert!(!is_local_share(Path::new(r"\\nas\media\x")));
+        // A drive whose root cannot be opened must not block other drives.
+        let gone = ('A'..='Z')
+            .rev()
+            .find(|c| *c != letter && !Path::new(&format!("{c}:\\")).exists());
+        if let Some(gone) = gone {
+            check_destination(dir.path(), &[format!("{gone}:\\").into()]).unwrap();
+        }
+    }
+
     use crate::*;
     use proptest::prelude::*;
 

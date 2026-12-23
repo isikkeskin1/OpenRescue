@@ -2,11 +2,12 @@
 
 use crate::query::{confidence_key, state_key};
 use crate::session::export_each;
-use crate::storage::{PREVIEW_LIMIT, none, preview_bytes};
+use crate::storage::{PREVIEW_LIMIT, doubt, none, preview_bytes};
 use crate::table::Record;
 use crate::{
     Ctx, ExportSummary, Fault, Item, Outcome, Preview, Result, Session, table::TableSession,
 };
+pub use backup_engine::remove_stale_copies;
 use backup_engine::{
     Backup, BackupError, Category, Chat, ContactValueKind, FileFilter, UnnamedFile,
     extract_unnamed, reconstruct,
@@ -122,7 +123,8 @@ pub fn open(path: &Path, password: Option<Password>, ctx: &Ctx) -> Result<Outcom
     let scan = backup.for_each_file(&FileFilter::default(), &job.child(), |f| {
         let name = f.path.rsplit('/').next().unwrap_or(&f.path).to_string();
         let sure = if f.present_on_disk {
-            Confidence::High
+            // Nothing has opened the file yet.
+            Confidence::Medium
         } else {
             Confidence::Low
         };
@@ -169,7 +171,7 @@ pub fn open(path: &Path, password: Option<Password>, ctx: &Ctx) -> Result<Outcom
             ids,
         })),
         warnings,
-        export: None,
+        ..Default::default()
     })
 }
 
@@ -226,7 +228,7 @@ fn without_index(path: &Path, why: &str, ctx: &Ctx) -> Result<Outcome> {
             items,
         })),
         warnings,
-        export: None,
+        ..Default::default()
     })
 }
 
@@ -261,8 +263,8 @@ impl Session for BackupSession {
         // The backup folder counts as the source, so nothing is saved into it.
         let source = [self.root.clone()];
         export_each(picks, &self.items, dest, &source, ctx, |i, to, job| {
-            self.backup.extract(&self.ids[i], to, job)?;
-            Ok(())
+            let (_, p) = self.backup.extract(&self.ids[i], to, job)?;
+            Ok(doubt(&p))
         })
     }
     fn as_any(&self) -> &dyn std::any::Any {
@@ -287,7 +289,7 @@ impl Session for LooseSession {
         let source = [self.root.clone()];
         export_each(picks, &self.items, dest, &source, ctx, |i, to, job| {
             extract_unnamed(&self.root, &self.files[i].id, to, job)?;
-            Ok(())
+            Ok(None)
         })
     }
     fn as_any(&self) -> &dyn std::any::Any {
@@ -626,7 +628,7 @@ pub fn records(s: &dyn Session, kind: RecordKind, ctx: &Ctx) -> Result<Outcome> 
             TableSession::new(rows.items, rows.records).protect(vec![s.root.clone()]),
         )),
         warnings,
-        export: None,
+        ..Default::default()
     })
 }
 

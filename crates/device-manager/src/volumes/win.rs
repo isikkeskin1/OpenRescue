@@ -16,7 +16,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, Set
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     DISK_GEOMETRY, FSCTL_ALLOW_EXTENDED_DASD_IO, GET_LENGTH_INFORMATION,
-    IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_LENGTH_INFO,
+    IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+    STORAGE_DEVICE_NUMBER,
 };
 
 /// Stops Windows showing "insert a disk" boxes on this thread while alive.
@@ -97,6 +98,29 @@ fn volume(root: &str) -> Volume {
         total: sized.then_some(total),
         free: sized.then_some(free),
     }
+}
+
+pub(super) fn free_space(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: `wide` is NUL-terminated, `free` is a live local, and the other
+    // out-pointers may be null.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, null_mut(), null_mut()) };
+    (ok != 0).then_some(free)
+}
+
+pub(super) fn disk_number(letter: char) -> Option<u32> {
+    let _quiet = QuietErrors::new();
+    // No access rights are needed to ask for metadata.
+    let file = OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(format!(r"\\.\{letter}:"))
+        .ok()?;
+    let mut number = STORAGE_DEVICE_NUMBER::default();
+    query(&file, IOCTL_STORAGE_GET_DEVICE_NUMBER, &mut number).ok()?;
+    Some(number.DeviceNumber)
 }
 
 pub(super) fn open_device(path: &str, is_volume: bool) -> Result<Device> {

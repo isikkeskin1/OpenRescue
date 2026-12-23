@@ -10,6 +10,7 @@ use map::{Map, Run, Status};
 use rescue_core::{Error, Job, Result, Source};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -44,6 +45,10 @@ const MAX_BLOCK: usize = 64 << 20;
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(30);
 /// How much recovered data is compared with the source before resuming.
 const VERIFY: u64 = 1 << 20;
+/// Pieces of the source that identify it.
+const SAMPLES: u64 = 64;
+/// Failed reads in a row before asking whether the drive is still there.
+const PATIENCE: u32 = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct BadRange {
@@ -64,6 +69,15 @@ pub struct ImageReport {
     pub resumed: bool,
 }
 
+/// The parts of the work that follow the first pass over the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Going over ranges that could not be read, in smaller pieces.
+    Damaged,
+    /// Comparing the finished image with what was read from the source.
+    Verify,
+}
+
 /// The map file that belongs to an image at `out`.
 pub fn map_path(out: &Path) -> PathBuf {
     let mut name: OsString = out.as_os_str().to_owned();
@@ -76,7 +90,16 @@ pub fn map_path(out: &Path) -> PathBuf {
 /// The caller must make sure that `out` is not on the source and that there is
 /// room for it. An existing file is only written to if its map shows that it is
 /// an earlier image of this source.
-pub fn image(src: &dyn Source, out: &Path, opts: &ImageOptions, job: &Job) -> Result<ImageReport> {
+///
+/// Everything written is read back and compared with what the source supplied.
+/// `phase` is called when a later phase begins and returns the job to measure it.
+pub fn image(
+    src: &dyn Source,
+    out: &Path,
+    opts: &ImageOptions,
+    job: &Job,
+    phase: &mut dyn FnMut(Phase) -> Job,
+) -> Result<ImageReport> {
     let sector = opts.sector_size as u64;
     if !map::valid_sector(sector)
         || opts.block_size < opts.sector_size
@@ -97,25 +120,28 @@ pub fn image(src: &dyn Source, out: &Path, opts: &ImageOptions, job: &Job) -> Re
     let (map, file, resumed) = open(src, out, &map_path, sector, job)?;
     let mut copy = Imager {
         src,
-        job,
+        job: job.clone(),
+        phase,
         file,
         map,
         map_path: &map_path,
         interval: opts.checkpoint_bytes,
         pending: 0,
         saved: Instant::now(),
-        resolved: 0,
+        written: BTreeMap::new(),
+        fresh: Vec::new(),
+        last_good: None,
+        failures: 0,
         buf: Vec::new(),
     };
-    copy.resolved = copy.map.bytes(Status::Done) + copy.map.bytes(Status::Bad);
-    job.set_done(copy.resolved);
     let outcome = copy.run(opts);
     // Keep what was copied even when the run is cancelled or fails.
     let saved = copy.checkpoint();
     outcome?;
     saved?;
 
-    let sha256 = hash_back(&mut copy.file, len, job)?;
+    let verify = (copy.phase)(Phase::Verify);
+    let sha256 = copy.verify(&verify)?;
     let unreadable = copy
         .map
         .runs
@@ -170,7 +196,8 @@ fn open(
         }
         // The map comes first: a crash in between leaves a map with nothing
         // done and no image, which a later run can safely continue.
-        let map = Map::new(len, sector);
+        let mut map = Map::new(len, sector);
+        map.samples = samples(src, sector, job)?;
         map.save(map_path)?;
         let file = create(out, len)?;
         return Ok((map, file, false));
@@ -189,6 +216,7 @@ fn open(
         if map.bytes(Status::Done) != 0 {
             return Err(refused(out, "the map exists but the image is missing"));
         }
+        same_samples(src, &map, out, job)?;
         let file = create(out, len)?;
         return Ok((map, file, true));
     };
@@ -199,6 +227,7 @@ fn open(
         ));
     }
     let mut file = OpenOptions::new().read(true).write(true).open(out)?;
+    same_samples(src, &map, out, job)?;
     same_source(src, &mut file, &map, out, job)?;
     file.set_len(len)?;
     Ok((map, file, true))
@@ -212,6 +241,38 @@ fn create(out: &Path, len: u64) -> Result<File> {
         .open(out)?;
     file.set_len(len)?;
     Ok(file)
+}
+
+/// Digests of small pieces spread evenly over the source. They tell two drives
+/// apart even where nothing has been copied yet. Blank pieces are recorded as
+/// such; pieces that cannot be read are `None`.
+fn samples(src: &dyn Source, sector: u64, job: &Job) -> Result<Vec<Option<String>>> {
+    let len = src.len();
+    let size = sector.max(4096).min(len);
+    let mut buf = vec![0; size as usize];
+    let mut out = Vec::new();
+    for i in 0..SAMPLES {
+        job.check()?;
+        let at = (u128::from(len - size) * u128::from(i) / u128::from(SAMPLES - 1)) as u64;
+        out.push(match src.read_exact_at(at / sector * sector, &mut buf) {
+            Ok(()) => Some(hex(&Sha256::digest(&buf))),
+            Err(e) if e.is_bad_read() => None,
+            Err(e) => return Err(e),
+        });
+    }
+    Ok(out)
+}
+
+fn same_samples(src: &dyn Source, map: &Map, out: &Path, job: &Job) -> Result<()> {
+    let now = samples(src, map.sector_size, job)?;
+    let mut both = map.samples.iter().zip(&now);
+    if map.samples.len() != now.len() || both.any(|(a, b)| a.is_some() && b.is_some() && a != b) {
+        return Err(refused(
+            out,
+            "it was started from another device, or the source has changed since",
+        ));
+    }
+    Ok(())
 }
 
 /// Compares the image with the source before anything is written to it: the
@@ -236,7 +297,7 @@ fn same_source(src: &dyn Source, file: &mut File, map: &Map, out: &Path, job: &J
         ours.resize(n, 0);
         match src.read_exact_at(at, theirs) {
             Ok(()) => {}
-            Err(Error::Io(_)) => return Ok(false),
+            Err(e) if e.is_bad_read() => return Ok(false),
             Err(e) => return Err(e),
         }
         file.seek(SeekFrom::Start(at))?;
@@ -280,17 +341,27 @@ fn same_source(src: &dyn Source, file: &mut File, map: &Map, out: &Path, job: &J
     Ok(())
 }
 
+type Digest32 = [u8; 32];
+
 struct Imager<'a> {
     src: &'a dyn Source,
-    job: &'a Job,
+    /// Measures the current phase.
+    job: Job,
+    phase: &'a mut dyn FnMut(Phase) -> Job,
     file: File,
     map: Map,
     map_path: &'a Path,
     interval: u64,
     pending: u64,
     saved: Instant,
-    /// Bytes that are either copied or known to be unreadable.
-    resolved: u64,
+    /// Length and digest of every piece written in this run, by offset.
+    written: BTreeMap<u64, (u64, Digest32)>,
+    /// Pieces written since the last checkpoint.
+    fresh: Vec<u64>,
+    /// Offset of a sector that could be read.
+    last_good: Option<u64>,
+    /// Failed reads since the last good one.
+    failures: u32,
     buf: Vec<u8>,
 }
 
@@ -298,7 +369,6 @@ impl Imager<'_> {
     fn run(&mut self, opts: &ImageOptions) -> Result<()> {
         let sector = self.map.sector_size;
         let block = (opts.block_size as u64).max(sector);
-        self.buf.resize(block as usize, 0);
         // Fast pass first, so that the healthy areas are saved before time is
         // spent, and a failing drive stressed, on the damaged ones.
         self.pass(Status::Untried, block, Status::Failed)?;
@@ -315,34 +385,48 @@ impl Imager<'_> {
 
     /// Reads every range in state `from` once, in pieces of `size`.
     fn pass(&mut self, from: Status, size: u64, on_error: Status) -> Result<()> {
+        let todo = self.map.bytes(from);
+        let mut done = 0;
+        if from == Status::Untried {
+            done = self.src.len() - todo;
+        } else if todo == 0 {
+            return Ok(());
+        } else {
+            self.job = (self.phase)(Phase::Damaged);
+            self.job.set_total(todo);
+        }
+        self.job.set_done(done);
         let mut at = 0;
         while let Some(Run { start, len, .. }) = self.map.next(at, from) {
             self.job.check()?;
             // Stay aligned to `size`, whatever the range boundaries are.
             let n = len.min(size - start % size);
-            let piece = &mut self.buf[..n as usize];
-            let outcome = match self.src.read_exact_at(start, piece) {
+            let mut piece = std::mem::take(&mut self.buf);
+            piece.resize(n as usize, 0);
+            let outcome = match self.src.read_exact_at(start, &mut piece) {
                 Ok(()) => {
-                    write_at(&mut self.file, start, piece)?;
+                    self.write(start, &piece)?;
+                    self.last_good = Some(start);
+                    self.failures = 0;
                     Status::Done
                 }
-                Err(Error::Io(_)) => {
+                Err(e) if e.is_bad_read() => {
+                    self.still_there()?;
                     if on_error == Status::Bad {
                         // A crash may have left data here that the map never
                         // recorded.
                         piece.fill(0);
-                        write_at(&mut self.file, start, piece)?;
+                        self.write(start, &piece)?;
                     }
                     on_error
                 }
                 Err(e) => return Err(e),
             };
+            self.buf = piece;
             self.map.set(start, n, outcome);
             at = start + n;
-            if from != Status::Bad && outcome != Status::Failed {
-                self.resolved += n;
-                self.job.set_done(self.resolved);
-            }
+            done += n;
+            self.job.set_done(done);
             self.pending += n;
             if self.pending >= self.interval || self.saved.elapsed() >= CHECKPOINT_EVERY {
                 self.checkpoint()?;
@@ -351,39 +435,96 @@ impl Imager<'_> {
         Ok(())
     }
 
-    /// The data is made durable before the map claims it.
+    fn write(&mut self, at: u64, data: &[u8]) -> Result<()> {
+        self.file.seek(SeekFrom::Start(at))?;
+        self.file.write_all(data)?;
+        let digest = Sha256::digest(data).into();
+        self.written.insert(at, (data.len() as u64, digest));
+        self.fresh.push(at);
+        Ok(())
+    }
+
+    /// After many failures in a row, reads a sector that worked before. If that
+    /// fails too, the drive is gone, and the rest must not be called damaged.
+    fn still_there(&mut self) -> Result<()> {
+        self.failures += 1;
+        if !self.failures.is_multiple_of(PATIENCE) {
+            return Ok(());
+        }
+        let Some(at) = self.last_good else {
+            return Ok(());
+        };
+        let n = self.map.sector_size.min(self.src.len() - at);
+        self.src
+            .read_exact_at(at, &mut vec![0; n as usize])
+            .map_err(|_| {
+                Error::Io(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "the drive stopped responding; reconnect it and choose the same file to continue",
+                ))
+            })
+    }
+
+    /// The data is made durable, and read back, before the map claims it.
     fn checkpoint(&mut self) -> Result<()> {
         self.file.sync_data()?;
+        let mut buf = Vec::new();
+        for at in std::mem::take(&mut self.fresh) {
+            let (len, digest) = self.written[&at];
+            buf.resize(len as usize, 0);
+            self.file.seek(SeekFrom::Start(at))?;
+            self.file.read_exact(&mut buf)?;
+            if Sha256::digest(&buf)[..] != digest {
+                return Err(changed());
+            }
+        }
         self.map.save(self.map_path)?;
         self.pending = 0;
         self.saved = Instant::now();
         Ok(())
     }
-}
 
-fn write_at(file: &mut File, offset: u64, data: &[u8]) -> Result<()> {
-    file.seek(SeekFrom::Start(offset))?;
-    file.write_all(data)?;
-    Ok(())
-}
-
-fn hash_back(file: &mut File, len: u64, job: &Job) -> Result<String> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut hash = Sha256::new();
-    let mut buf = vec![0; 1 << 20];
-    let mut total = 0u64;
-    loop {
-        job.check()?;
-        match file.read(&mut buf)? {
-            0 => break,
-            n => {
-                hash.update(&buf[..n]);
-                total += n as u64;
-            }
+    /// Reads the whole image once: compares the pieces of this run with what the
+    /// source gave, and returns the digest of everything. Pieces of an earlier
+    /// run were compared before its map listed them.
+    fn verify(&mut self, job: &Job) -> Result<String> {
+        const PIECE: u64 = 1 << 20;
+        let len = self.src.len();
+        if self.file.metadata()?.len() != len {
+            return Err(changed());
         }
+        job.set_total(len);
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut whole = Sha256::new();
+        let mut buf = Vec::new();
+        let mut pieces = self.written.iter().peekable();
+        let mut at = 0;
+        while at < len {
+            job.check()?;
+            let next = pieces.peek().map_or(len, |(start, _)| **start);
+            let (n, digest) = if next == at {
+                let (_, (n, digest)) = pieces.next().expect("peeked");
+                (*n, Some(digest))
+            } else {
+                ((next - at).min(PIECE), None)
+            };
+            buf.resize(n as usize, 0);
+            self.file.read_exact(&mut buf)?;
+            if digest.is_some_and(|d| Sha256::digest(&buf)[..] != d[..]) {
+                return Err(changed());
+            }
+            whole.update(&buf);
+            at += n;
+            job.set_done(at);
+        }
+        Ok(hex(&whole.finalize()))
     }
-    if total != len {
-        return Err(Error::VerifyFailed("the image".into()));
-    }
-    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn changed() -> Error {
+    Error::VerifyFailed("the image".into())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

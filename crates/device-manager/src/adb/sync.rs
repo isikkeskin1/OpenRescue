@@ -137,6 +137,38 @@ fn stat_on(conn: &mut Conn, path: &str) -> Result<Option<RemoteStat>> {
     }))
 }
 
+/// Free space that a copy may not use up.
+const KEEP_FREE: u64 = 1 << 30;
+const CHECK_EVERY: u64 = 64 << 20;
+
+/// Stops a copy before it fills the disk. The protocol reports sizes modulo
+/// 4 GiB, so a sender that never stops cannot be told from a large file.
+struct Reserve<'a, W> {
+    out: W,
+    free: &'a dyn Fn() -> Option<u64>,
+    since: u64,
+}
+
+impl<W: Write> Write for Reserve<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.since >= CHECK_EVERY {
+            self.since = 0;
+            if (self.free)().is_some_and(|n| n < KEEP_FREE) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "less than 1 GB is left on the drive with the temporary folder",
+                ));
+            }
+        }
+        let n = self.out.write(buf)?;
+        self.since += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
 impl AdbClient {
     /// `None` when the path does not exist or cannot be examined. Symbolic
     /// links are not followed.
@@ -226,7 +258,13 @@ impl AdbClient {
         let stat =
             stat_on(&mut conn, path)?.ok_or_else(|| Error::RemoteNotFound(path.to_string()))?;
         let mut staged = tempfile::NamedTempFile::new()?;
-        let size = receive(&mut conn, path, stat, staged.as_file_mut(), job)?;
+        let folder = std::env::temp_dir();
+        let mut out = Reserve {
+            out: staged.as_file_mut(),
+            free: &|| crate::volumes::free_space(&folder),
+            since: CHECK_EVERY,
+        };
+        let size = receive(&mut conn, path, stat, &mut out, job)?;
         staged.as_file_mut().flush()?;
 
         let item = Artifact {
@@ -370,4 +408,25 @@ fn receive(
         ));
     }
     Ok(got)
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    use super::*;
+
+    #[test]
+    fn an_endless_sender_stops_before_the_disk_is_full() {
+        let left = std::cell::Cell::new(3u64 << 30);
+        let free = || {
+            left.set(left.get() - CHECK_EVERY);
+            Some(left.get())
+        };
+        let mut out = Reserve {
+            out: std::io::sink(),
+            free: &free,
+            since: CHECK_EVERY,
+        };
+        let err = std::io::copy(&mut std::io::repeat(7), &mut out).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+    }
 }

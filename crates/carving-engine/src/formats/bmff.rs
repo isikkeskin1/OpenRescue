@@ -3,7 +3,6 @@
 use super::Found;
 use crate::Kind;
 use crate::reader::Reader;
-use rescue_core::Confidence;
 
 const TOP_LEVEL: [&[u8; 4]; 18] = [
     b"moov", b"mdat", b"free", b"skip", b"wide", b"uuid", b"meta", b"mfra", b"moof", b"pdin",
@@ -90,7 +89,7 @@ pub(super) fn parse(r: &mut Reader, start: u64) -> Option<Found> {
     }
     if index && data {
         Some(
-            Found::whole(kind, verified, Confidence::Medium)
+            Found::whole(kind, verified)
                 .note("Box layout was checked; the media data has no checksum."),
         )
     } else {

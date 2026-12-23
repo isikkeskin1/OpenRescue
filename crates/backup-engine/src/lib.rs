@@ -18,6 +18,7 @@ mod parsers;
 mod reconstruct;
 mod sniff;
 mod sql;
+mod stale;
 #[cfg(test)]
 mod testkit;
 #[cfg(test)]
@@ -33,3 +34,4 @@ pub use parsers::{
 };
 pub use reconstruct::{KnownFile, ReconstructReport, UnnamedFile, extract_unnamed, reconstruct};
 pub use sniff::FileKind;
+pub use stale::remove_stale_copies;

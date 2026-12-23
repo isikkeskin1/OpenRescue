@@ -216,3 +216,145 @@ fn huge_declared_sizes_allocate_nothing() {
     let r = scan_all(&b);
     assert!(r.warnings[0].contains("source ends"));
 }
+
+#[test]
+fn impossible_sizes_are_not_exported() {
+    let mut v = ExFatVolume::new(2000, 1);
+    let data = Rng(2).bytes(900);
+    let none = v.add_valid(0, "nothing.bin", &[], 0, &[]);
+    let some = v.add_valid(0, "some.bin", &data, 900, &[100, 101]);
+    let homeless = v.add_valid(0, "homeless.bin", &[], 0, &[]);
+    v.claim_size(none, 1 << 60);
+    v.claim_size(some, 1 << 60);
+    v.claim_size(homeless, 4096);
+    let img = v.image();
+    let r = scan_all(&img);
+    for name in ["nothing.bin", "homeless.bin"] {
+        let a = by_path(&r, name);
+        expect(a, State::Existing, Integrity::Corrupt, Confidence::Low);
+        assert!(export(&img, a).is_err(), "{name}");
+    }
+    // Bytes that were really written are still offered.
+    let a = by_path(&r, "some.bin");
+    expect(a, State::Existing, Integrity::Partial, Confidence::Low);
+    assert_eq!(export(&img, a).unwrap(), data);
+}
+
+#[test]
+fn ntfs_holes_are_rated_and_bounded() {
+    use common::ntfs::nonresident;
+    let cs = 1024u64;
+    let mut v = NtfsVolume::new(2000, cs as usize, false);
+    let data = Rng(3).bytes(1024);
+    let huge = 0x7FFF_FFFFu32;
+    for (name, runs) in [
+        ("huge.bin", vec![(None, huge)]),
+        ("small.bin", vec![(None, 4)]),
+        ("tail.bin", vec![(Some(900), 1), (None, huge)]),
+        // Larger than the volume, as sparse files may be.
+        ("sound.bin", vec![(None, 5000), (Some(901), 1)]),
+    ] {
+        let size = runs.iter().map(|r| u64::from(r.1)).sum::<u64>() * cs;
+        let used: Vec<u32> = runs.iter().filter_map(|r| r.0).collect();
+        v.write(&used, &data);
+        let a = nonresident(0x80, 0x8000, 0, &runs, size, size, cs as usize);
+        let f = v.add_raw(0, &[(name, 1)], vec![a], used);
+        v.delete(f);
+    }
+    let img = v.image();
+    let r = scan_all(&img);
+    for name in ["huge.bin", "small.bin", "tail.bin"] {
+        let a = by_path(&r, name);
+        expect(a, State::Deleted, Integrity::Partial, Confidence::Low);
+    }
+    assert!(export(&img, by_path(&r, "huge.bin")).is_err());
+    assert_eq!(export(&img, by_path(&r, "tail.bin")).unwrap(), data);
+    let a = by_path(&r, "sound.bin");
+    expect(a, State::Deleted, Integrity::Unchecked, Confidence::Medium);
+    let out = export(&img, a).unwrap();
+    assert_eq!(out.len(), 5001 * 1024);
+    assert_eq!(out[5000 * 1024..], data);
+}
+
+fn broken_folders(img: &[u8]) -> Vec<String> {
+    let mut w = scan_all(img).warnings;
+    w.retain(|w| w.contains("could not be read to its end") || w.contains("more folders"));
+    w
+}
+
+#[test]
+fn folders_with_broken_chains_are_reported() {
+    let mut v = ExFatVolume::new(4000, 1);
+    for i in 0..60 {
+        v.add_at(0, &format!("f{i}.txt"), b"hello", &[1000 + i]);
+    }
+    assert_eq!(scan_all(&v.image()).artifacts.len(), 60);
+    assert!(broken_folders(&v.image()).is_empty());
+    let root = v.root();
+    // Free, out of range, and a loop.
+    for to in [0, 0xFFFF_0000, root[0]] {
+        v.set_link(root[1], to);
+        let img = v.image();
+        assert!(scan_all(&img).artifacts.len() < 60);
+        let w = broken_folders(&img);
+        assert!(w.len() == 1 && w[0].contains("the main folder"), "{w:?}");
+    }
+
+    for bits in [16, 32] {
+        let mut v = FatVolume::new(bits, 5000, 1);
+        let mut dirs = Vec::new();
+        for n in 0..15 {
+            let d = v.mkdir(0, &format!("DIR{n}"));
+            for i in 0..20 {
+                v.add(d, &format!("F{i}"), b"x");
+            }
+            dirs.push(v.dirs[d][0]);
+        }
+        assert!(broken_folders(&v.image()).is_empty());
+        v.link(dirs[3], 0);
+        let w = broken_folders(&v.image());
+        assert!(w.len() == 1 && w[0].contains("DIR3"), "{w:?}");
+        // The number of warnings stays small however many are damaged.
+        for c in &dirs {
+            v.link(*c, *c);
+        }
+        let w = broken_folders(&v.image());
+        assert_eq!(w.len(), 11);
+        assert!(w[10].starts_with("5 more"), "{w:?}");
+    }
+
+    let mut img = FatVolume::new(32, 5000, 1).image();
+    put(&mut img, 44, &0x0FFF_0000u32.to_le_bytes());
+    assert_eq!(broken_folders(&img).len(), 1);
+}
+
+#[test]
+fn repeated_entries_for_one_scattered_file_stay_small() {
+    let (pieces, copies) = (3000u32, 1500);
+    let mut v = ExFatVolume::new(8000, 1);
+    let data = Rng(4).bytes(pieces as usize * 512);
+    let list: Vec<u32> = (0..pieces).map(|i| 50 + 2 * i).collect();
+    let f = v.add_at(0, "a.bin", &data, &list);
+    v.delete(f);
+    let mut img = v.image();
+    let at = img.chunks(32).position(|e| e[0] == 5 && e[1] == 2).unwrap() * 32;
+    let set = img[at..at + 96].to_vec();
+    // Free clusters full of copies are picked up as pieces of lost folders.
+    for i in 0..copies {
+        let p = v.place(6100 + i as u32 / 5) + i % 5 * 96;
+        put(&mut img, p, &set);
+    }
+    let r = scan_all(&img);
+    let extents: usize = r
+        .artifacts
+        .iter()
+        .map(|a| match &a.content {
+            Content::Extents(e) => e.len(),
+            Content::Inline(_) => 0,
+        })
+        .sum();
+    assert!(r.artifacts.len() > 100, "{}", r.artifacts.len());
+    assert!(extents <= (1 << 19) + pieces as usize, "{extents}");
+    assert!(r.warnings.iter().any(|w| w.contains("same content")));
+    assert_eq!(export(&img, by_path(&r, "a.bin")).unwrap(), data);
+}

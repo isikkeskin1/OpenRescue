@@ -1,6 +1,7 @@
 //! Walks what SQLite can still see, then searches everything it cannot.
 
 use crate::format::*;
+use crate::journal::{self, Opened};
 use crate::pager::{Image, Pager, View, Wal, valid_page_size, wal_page_size};
 use crate::scan::{Damage, Scanner};
 use crate::schema::{fits, parse_table};
@@ -97,12 +98,15 @@ struct Engine<'a> {
     damaged_tables: HashSet<usize>,
     warnings: Vec<String>,
     declared_free: u32,
+    journal: Option<JournalInfo>,
     chain_budget: Counter<u64>,
     visited: u64,
 }
 
-pub fn analyze(db: &dyn Source, wal: Option<&dyn Source>, job: &Job) -> Result<Analysis> {
-    let mut e = Engine::open(db, wal, job)?;
+/// Describes a database without returning rows. Pass the files found beside it
+/// in `sidecars`, or the result may show uncommitted or outdated content.
+pub fn analyze(db: &dyn Source, sidecars: Sidecars, job: &Job) -> Result<Analysis> {
+    let mut e = Engine::open(db, sidecars, job)?;
     e.load(&mut |_, _| {})?;
     let mut ev = Evidence::default();
     let base = e.visited;
@@ -116,13 +120,15 @@ pub fn analyze(db: &dyn Source, wal: Option<&dyn Source>, job: &Job) -> Result<A
     Ok(e.into_analysis(&ev))
 }
 
+/// Returns live rows and everything recoverable beyond them. Pass the files
+/// found beside the database in `sidecars`.
 pub fn recover(
     db: &dyn Source,
-    wal: Option<&dyn Source>,
+    sidecars: Sidecars,
     options: &RecoverOptions,
     job: &Job,
 ) -> Result<Recovery> {
-    let mut e = Engine::open(db, wal, job)?;
+    let mut e = Engine::open(db, sidecars, job)?;
     let mut c = Collector::new(options);
     e.load(&mut |table, row| c.live(table, row))?;
     let mut ev = Evidence::default();
@@ -161,6 +167,39 @@ pub fn recover(
             for x in e.search(page, &old, &place) {
                 c.add(x, &e);
             }
+        }
+    }
+    // What the unfinished transaction wrote comes after everything committed, so
+    // that only rows it changed are blamed on it.
+    let mut undone: Vec<u32> = e
+        .pager
+        .journal
+        .iter()
+        .flat_map(|j| j.originals.keys().copied())
+        .collect();
+    if let Some(j) = &e.pager.journal {
+        undone.extend(j.pages.saturating_add(1)..=e.pager.file_pages());
+    }
+    undone.sort_unstable();
+    for page in undone {
+        job.check()?;
+        let Some(raw) = e.pager.read(page, View::Raw) else {
+            continue;
+        };
+        let old = e.pager.read(page, View::File);
+        if old.is_some_and(|old| old.data == raw.data) {
+            continue;
+        }
+        let place = Place {
+            base: FoundIn::UncommittedPage,
+            owner: e.owner(page),
+            live: false,
+            hint: Some(RowState::Unknown),
+            view: View::Raw,
+            from: if page == 1 { 100 } else { 0 },
+        };
+        for x in e.search(page, &raw, &place) {
+            c.add(x, &e);
         }
     }
     let frames = e.pager.wal.as_ref().map_or(0, |w| w.frames.len());
@@ -262,15 +301,62 @@ fn guess_page_size(db: &dyn Source) -> Option<usize> {
     (best.0 > 0).then_some(best.1)
 }
 
+/// Reads the journal and explains what it means for the rows.
+fn undo<'a>(
+    db: &dyn Source,
+    src: Option<&'a dyn Source>,
+    warnings: &mut Vec<String>,
+    job: &Job,
+) -> Result<(Option<journal::Journal<'a>>, Option<JournalInfo>)> {
+    // SQLite discards a journal beside an empty database.
+    let Some(src) = src.filter(|_| !db.is_empty()) else {
+        return Ok((None, None));
+    };
+    let mut info = JournalInfo {
+        rolled_back: false,
+        pages_restored: 0,
+        reliable: false,
+    };
+    match journal::open(src, job)? {
+        Opened::Finished => Ok((None, None)),
+        Opened::Unusable(why) => {
+            warnings.push(format!(
+                "A rollback journal is present, so a transaction may have been unfinished, but {why}. Rows given as live may include changes that were never committed."
+            ));
+            Ok((None, Some(info)))
+        }
+        Opened::Hot(j) => {
+            info.rolled_back = true;
+            info.pages_restored = j.originals.len() as u64;
+            info.reliable = !j.cut_short;
+            warnings.push(format!(
+                "A transaction was unfinished when this database was copied. {} pages were restored from the rollback journal, so live rows are those from before it.",
+                info.pages_restored
+            ));
+            if j.cut_short {
+                warnings.push(
+                    "The rollback journal is damaged part of the way through. Rows given as live may include changes that were never committed.".into(),
+                );
+            }
+            Ok((Some(j), Some(info)))
+        }
+    }
+}
+
 fn nonzero(b: &[u8]) -> bool {
     b.iter().any(|&x| x != 0)
 }
 
 impl<'a> Engine<'a> {
-    fn open(db: &'a dyn Source, wal: Option<&'a dyn Source>, job: &'a Job) -> Result<Self> {
+    fn open(db: &'a dyn Source, sidecars: Sidecars<'a>, job: &'a Job) -> Result<Self> {
+        let wal = sidecars.wal;
+        let mut warnings = Vec::new();
+        let (journal, journal_info) = undo(db, sidecars.journal, &mut warnings, job)?;
         let head = db.read_vec(0, 100).unwrap_or_default();
-        let page_size = usable_header(&head)
-            .map(|h| h.0)
+        let page_size = journal
+            .as_ref()
+            .map(|j| j.page_size)
+            .or_else(|| usable_header(&head).map(|h| h.0))
             .or_else(|| wal.and_then(wal_page_size))
             .or_else(|| guess_page_size(db))
             .ok_or_else(|| {
@@ -279,7 +365,6 @@ impl<'a> Engine<'a> {
                     "no header and no recognisable pages; the file may be encrypted or something else",
                 )
             })?;
-        let mut warnings = Vec::new();
         let wal = match wal {
             Some(w) => Wal::open(w, page_size, job)?,
             None => None,
@@ -289,7 +374,12 @@ impl<'a> Engine<'a> {
                 "The WAL header is damaged or belongs to another database, so its frames are treated as leftovers.".into(),
             );
         }
-        let pager = Pager { db, wal, page_size };
+        let pager = Pager {
+            db,
+            wal,
+            journal,
+            page_size,
+        };
         let first = pager.read(1, View::Current).map(|i| i.data);
         let header = first.filter(|b| usable_header(b).is_some_and(|h| h.0 == page_size));
         let field = |at| header.as_ref().and_then(|h| be32(h, at)).unwrap_or(0);
@@ -303,6 +393,7 @@ impl<'a> Engine<'a> {
             .wal
             .as_ref()
             .and_then(|w| w.pages)
+            .or(pager.journal.as_ref().map(|j| j.pages))
             .or(in_header)
             .unwrap_or_else(|| pager.file_pages());
         let usable = header
@@ -331,8 +422,19 @@ impl<'a> Engine<'a> {
             visited: 0,
             header,
             pager,
+            journal: journal_info,
         };
-        if e.header.is_none() {
+        let created = e.pager.journal.as_ref().is_some_and(|j| j.pages == 0);
+        if created {
+            e.warnings.push(
+                "The unfinished transaction was the first one, so the database was empty before it.".into(),
+            );
+            e.g.encoding = match be32(&head, 56) {
+                Some(2) => Encoding::Utf16Le,
+                Some(3) => Encoding::Utf16Be,
+                _ => Encoding::Utf8,
+            };
+        } else if e.header.is_none() {
             e.warnings.push(
                 "The first page is unusable. Page size and text encoding were worked out from the remaining pages, and table names are lost."
                     .into(),
@@ -417,10 +519,10 @@ impl<'a> Engine<'a> {
     fn all_pages(&self) -> Vec<u32> {
         let n = self.pager.file_pages();
         let mut v: Vec<u32> = (1..=n).collect();
-        if let Some(w) = &self.pager.wal {
-            let extra: BTreeSet<u32> = w.current.keys().copied().filter(|&p| p > n).collect();
-            v.extend(extra);
-        }
+        let wal = self.pager.wal.iter().flat_map(|w| w.current.keys());
+        let journal = self.pager.journal.iter().flat_map(|j| j.originals.keys());
+        let extra: BTreeSet<u32> = wal.chain(journal).copied().filter(|&p| p > n).collect();
+        v.extend(extra);
         v
     }
 
@@ -515,7 +617,12 @@ impl<'a> Engine<'a> {
             .into_iter()
             .collect();
         let mut found: Vec<TableInfo> = Vec::new();
-        let mut take = |old: Vec<Candidate>, tables: &[TableInfo]| {
+        let mut known: HashSet<String> = self
+            .tables
+            .iter()
+            .map(|t| t.name.to_ascii_lowercase())
+            .collect();
+        let mut take = |old: Vec<Candidate>| {
             for c in old {
                 let [
                     Value::Text(kind),
@@ -527,12 +634,11 @@ impl<'a> Engine<'a> {
                 else {
                     continue;
                 };
-                let known = |t: &TableInfo| t.name.eq_ignore_ascii_case(name);
+                let folded = name.to_ascii_lowercase();
                 if kind != "table"
                     || c.table != Some(SCHEMA)
                     || !c.record.uncertain.is_empty()
-                    || tables.iter().any(known)
-                    || found.iter().any(known)
+                    || known.contains(&folded)
                     || found.len() >= 1000
                 {
                     continue;
@@ -540,6 +646,7 @@ impl<'a> Engine<'a> {
                 let root = u32::try_from(*root).unwrap_or(0);
                 if let Some(mut t) = parse_table(name, root, sql) {
                     t.dropped = true;
+                    known.insert(folded);
                     found.push(t);
                 }
             }
@@ -549,7 +656,7 @@ impl<'a> Engine<'a> {
                 continue;
             };
             if let Some(place) = self.place(page, &img) {
-                take(self.search(page, &img, &place), &self.tables);
+                take(self.search(page, &img, &place));
             }
             let place = |base, view| Place {
                 base,
@@ -562,12 +669,12 @@ impl<'a> Engine<'a> {
             if let Some(w) = &self.pager.wal {
                 if let Some(old) = self.pager.read(page, View::File) {
                     let place = place(FoundIn::ReplacedPage, View::File);
-                    take(self.search(page, &old, &place), &self.tables);
+                    take(self.search(page, &old, &place));
                 }
                 for &i in w.versions(page).iter().rev().take(1000) {
                     if let Some(old) = self.pager.frame(i) {
                         let place = place(FoundIn::ReplacedPage, View::Frame(i));
-                        take(self.search(page, &old, &place), &self.tables);
+                        take(self.search(page, &old, &place));
                     }
                 }
             }
@@ -838,7 +945,14 @@ impl<'a> Engine<'a> {
         match self.roles.get(&page) {
             Some(Role::Table(_) | Role::Index) => p.live = true,
             Some(Role::Overflow | Role::System) => return None,
-            Some(Role::Free) => {}
+            // SQLite does not journal free pages before reusing them, so the
+            // unfinished transaction may have written this one.
+            Some(Role::Free) => {
+                let undone = self.pager.journal.as_ref();
+                if undone.is_some_and(|j| !j.originals.contains_key(&page)) {
+                    p.hint = Some(RowState::Unknown);
+                }
+            }
             Some(Role::Trunk) => {
                 let n = be32(&img.data, 4).unwrap_or(0) as usize;
                 p.from = n.saturating_mul(4).saturating_add(8).min(self.g.usable);
@@ -1012,7 +1126,10 @@ impl<'a> Engine<'a> {
             } else if checksum && attribution == Attribution::Page && c.overflow.is_none() {
                 Confidence::Verified
             } else if attribution == Attribution::Page
-                && !matches!(place.base, FoundIn::WalFrame { .. })
+                && !matches!(
+                    place.base,
+                    FoundIn::WalFrame { .. } | FoundIn::UncommittedPage
+                )
                 && c.overflow.is_none()
             {
                 Confidence::High
@@ -1270,6 +1387,7 @@ impl<'a> Engine<'a> {
             tables: self.tables,
             damaged_pages: self.damaged,
             wal,
+            journal: self.journal,
             outlook: Outlook {
                 deleted_rows,
                 looks_securely_deleted,
@@ -1293,6 +1411,8 @@ struct Collector<'o> {
     bytes: u64,
     duplicates: u64,
     truncated: bool,
+    /// The byte limit was passed while completing a row; nothing more is added.
+    full: bool,
     warnings: Vec<String>,
 }
 
@@ -1311,18 +1431,31 @@ enum Key {
     TailShape(usize),
 }
 
+fn value_weight(v: &Value) -> u64 {
+    40 + match v {
+        Value::Text(s) => s.len() as u64,
+        Value::Blob(b) => b.len() as u64,
+        _ => 0,
+    }
+}
+
 fn weight(values: &[Value]) -> u64 {
-    values
-        .iter()
-        .map(|v| {
-            32 + match v {
-                Value::Text(s) => s.len() as u64,
-                Value::Blob(b) => b.len() as u64,
-                _ => 0,
-            }
-        })
-        .sum::<u64>()
-        + 128
+    values.iter().map(value_weight).sum::<u64>() + 256
+}
+
+fn notes_weight(notes: &[String]) -> u64 {
+    notes.iter().map(|n| n.len() as u64 + 24).sum()
+}
+
+/// What [`present`] adds to a stored record. Columns added later take their
+/// default from the definition, which can be far larger than the row.
+fn added_weight(t: &TableInfo, stored: usize) -> u64 {
+    let later = t.storage_order.iter().skip(stored);
+    let defaults: u64 = later
+        .filter_map(|&c| t.columns[c].default.as_ref())
+        .map(value_weight)
+        .sum();
+    defaults + 40 * t.columns.len().saturating_sub(stored) as u64 + 100
 }
 
 impl<'o> Collector<'o> {
@@ -1338,6 +1471,7 @@ impl<'o> Collector<'o> {
             bytes: 0,
             duplicates: 0,
             truncated: false,
+            full: false,
             warnings: Vec::new(),
         }
     }
@@ -1439,7 +1573,9 @@ impl<'o> Collector<'o> {
                 hint: Some(RowState::Live),
                 found_in: FoundIn::BTree,
                 page: row.page,
-                confidence: if sound {
+                confidence: if sound && e.journal.as_ref().is_some_and(|j| !j.reliable) {
+                    Confidence::Medium
+                } else if sound {
                     Confidence::High
                 } else {
                     Confidence::Low
@@ -1467,7 +1603,7 @@ impl<'o> Collector<'o> {
             self.accept(c, e);
         } else if !self.known(&c) && self.room(&c.record.values) {
             // Weaker finds wait until every better copy has been seen.
-            self.bytes += 64;
+            self.bytes = self.bytes.saturating_add(notes_weight(&c.notes));
             self.later.push(c);
         }
     }
@@ -1559,6 +1695,9 @@ impl<'o> Collector<'o> {
     }
 
     fn emit(&mut self, c: Candidate, e: &Engine) {
+        if self.full {
+            return;
+        }
         let state = self.state(&c, e);
         let mut notes = c.notes;
         if state == RowState::Unknown && c.found_in != FoundIn::BTree {
@@ -1568,12 +1707,28 @@ impl<'o> Collector<'o> {
                         status: WalStatus::Uncommitted,
                         ..
                     } => "Written by a transaction that was never committed.",
+                    FoundIn::UncommittedPage => {
+                        "Found in a page as an unfinished transaction left it, so the row may never have been committed."
+                    }
+                    FoundIn::FreelistPage if e.pager.journal.is_some() => {
+                        "An unfinished transaction may have written this page, so the row may never have been committed."
+                    }
                     _ => "The database is damaged here, so this row may not have been deleted.",
                 }
                 .into(),
             );
         }
         let info = c.table.map(|t| &e.tables[t]);
+        let added = notes_weight(&notes)
+            + info.map_or(0, |t| {
+                t.name.len() as u64 + added_weight(t, c.record.values.len())
+            });
+        self.bytes = self.bytes.saturating_add(added);
+        if self.bytes > self.options.max_bytes {
+            self.truncated = true;
+            self.full = true;
+            return;
+        }
         let (values, uncertain_columns) = match info {
             Some(t) if !t.columns.is_empty() => {
                 present(t, c.rowid, c.record.values, &c.record.uncertain, &mut notes)

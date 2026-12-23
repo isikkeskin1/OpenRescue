@@ -209,3 +209,21 @@ fn lost_volumes_are_found_once() {
     let bytes = w.read_vec(e[0].offset.unwrap(), data.len()).unwrap();
     assert_eq!(bytes, data);
 }
+
+#[test]
+fn overlapping_partitions_are_limited() {
+    let same = vec![(100, 1899, "copy"); 100];
+    let t = list(&gpt(512, 2048, &same));
+    assert_eq!(t.partitions.len(), 1);
+    assert!(t.warnings[0].contains("99 partitions"));
+    // Slightly different ranges must not get around the limit.
+    let shifted: Vec<_> = (0..100).map(|i| (100 + i, 1899, "copy")).collect();
+    let t = list(&gpt(512, 2048, &shifted));
+    let total: u64 = t.partitions.iter().map(|p| p.len).sum();
+    assert!(t.partitions.len() > 1 && total <= 4 * 2048 * 512);
+    // Two that disagree are both kept, as either may be the right one.
+    let t = list(&gpt(512, 2048, &[(100, 999, "a"), (500, 1500, "b")]));
+    assert_eq!(t.partitions.len(), 2);
+    let outside = vec![(5000, 6000, "gone"); 100];
+    assert!(list(&gpt(512, 2048, &outside)).warnings.len() <= 22);
+}

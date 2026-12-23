@@ -1,7 +1,6 @@
 use super::Found;
 use crate::Kind;
 use crate::reader::Reader;
-use rescue_core::Confidence;
 
 pub(super) fn parse(r: &mut Reader, start: u64) -> Option<Found> {
     let h = r.array::<108>(start)?;
@@ -33,7 +32,8 @@ pub(super) fn parse(r: &mut Reader, start: u64) -> Option<Found> {
         return (len >= page).then(|| Found::cut(Kind::Sqlite, len, page));
     }
     Some(
-        Found::whole(Kind::Sqlite, size, Confidence::Medium)
+        Found::whole(Kind::Sqlite, size)
+            .checked(page)
             .note("The header was checked and the length taken from its page count; other pages were not examined."),
     )
 }

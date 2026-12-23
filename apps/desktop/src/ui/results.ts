@@ -2,14 +2,19 @@ import {
   AppWindow, Archive, Contact, Database, FileText, Image, LayoutGrid, List, MessageCircle, Music, Phone, Search, SearchX, Video, X,
   File as FileIcon, type IconNode,
 } from "lucide";
-import { api, errorText, type Item, type Preview, type Query, type ResultPage, type SortKey } from "../api";
+import { api, errorText, type Failed, type Item, type Preview, type Query, type ResultPage, type SortKey } from "../api";
 import { bytes, count, date, t } from "../i18n";
 import { button, empty, fill, h, icon, iconButton, list, notice, tile } from "./dom";
+import { confirm } from "./dialog";
 import { runJob } from "./job";
 
 const PAGE = 200;
 const LIST_ROW = 48;
 const CARD = 158;
+/** Browsers stop laying out elements somewhat above this height. */
+const TALLEST = 15_000_000;
+/** Characters of picture data kept for the gallery. */
+const THUMB_ROOM = 64_000_000;
 
 const stateText: Record<string, string> = {
   existing: "Existing", deleted: "Deleted", backup_copy: "Backup copy",
@@ -41,6 +46,10 @@ export function resultsView(session: number, config: ResultOptions = {}): HTMLEl
   let version = 0;
   let cursor = 0;
   let gallery = false;
+  /** Savable items that match the current search, once they were asked for. */
+  let matching: Set<string> | null = null;
+  /** How many of the selected items match it. */
+  let here = 0;
 
   const search = h("input", { type: "search", placeholder: t("Search names and folders"), "aria-label": t("Search results") });
   const state = h("select", { "aria-label": t("Status") });
@@ -57,6 +66,8 @@ export function resultsView(session: number, config: ResultOptions = {}): HTMLEl
   const thumbs = new Map<string, Preview>();
   const waiting: { id: string; el: HTMLElement }[] = [];
   let active = 0;
+  let held = 0;
+  const weight = (p: Preview) => (p.kind === "image" ? p.data.length : 100);
   async function pump(): Promise<void> {
     while (active < 4 && waiting.length) {
       const { id, el } = waiting.pop()!;
@@ -64,7 +75,12 @@ export function resultsView(session: number, config: ResultOptions = {}): HTMLEl
       active++;
       void api.preview(session, id).then((p) => {
         thumbs.set(id, p);
-        if (thumbs.size > 240) thumbs.delete(thumbs.keys().next().value!);
+        held += weight(p);
+        for (const [old, gone] of thumbs) {
+          if (held <= THUMB_ROOM || old === id) break;
+          thumbs.delete(old);
+          held -= weight(gone);
+        }
         if (el.isConnected) picture(el, p);
       }).catch(() => {}).finally(() => { active--; void pump(); });
     }
@@ -103,6 +119,9 @@ export function resultsView(session: number, config: ResultOptions = {}): HTMLEl
   async function reload(): Promise<void> {
     version++;
     pages.clear();
+    matching = null;
+    here = 0;
+    if (selected.size) void recount();
     cursor = 0;
     body.scrollTop = 0;
     paintHeads();
@@ -147,14 +166,21 @@ export function resultsView(session: number, config: ResultOptions = {}): HTMLEl
   const perRow = () => (gallery ? Math.max(1, Math.floor(((body.clientWidth || 640) - 16) / 150)) : 1);
   const rowHeight = () => (gallery ? CARD : LIST_ROW);
 
+  /** Scroll position in rows' own pixels. Very long lists are squeezed to fit. */
+  function squeeze(): number {
+    const full = Math.ceil(matched / perRow()) * rowHeight();
+    const view = body.clientHeight || 480;
+    return full > TALLEST ? (full - view) / (TALLEST - view) : 1;
+  }
   function paint(): void {
     const n = perRow();
     const size = rowHeight();
-    spacer.style.height = `${Math.ceil(matched / n) * size}px`;
+    spacer.style.height = `${Math.min(TALLEST, Math.ceil(matched / n) * size)}px`;
+    const top = body.scrollTop * squeeze();
     body.setAttribute("aria-rowcount", String(Math.ceil(matched / n)));
-    const first = Math.max(0, Math.floor(body.scrollTop / size) - 3);
+    const first = Math.max(0, Math.floor(top / size) - 3);
     const last = first + Math.ceil((body.clientHeight || 480) / size) + 6;
-    canvas.style.transform = `translateY(${first * size}px)`;
+    canvas.style.transform = `translateY(${body.scrollTop + first * size - top}px)`;
     canvas.style.setProperty("--per-row", String(n));
     waiting.length = 0;
     const out: Node[] = [];
@@ -164,7 +190,7 @@ export function resultsView(session: number, config: ResultOptions = {}): HTMLEl
       out.push(!item ? h("div", { class: gallery ? "card" : "grid-row", role: "row" }) : gallery ? card(item, i) : line(item, i));
     }
     canvas.replaceChildren(...out);
-    all.checked = matched > 0 && selected.size >= matched;
+    all.checked = !!matching && here > 0 && here === matching.size;
     all.indeterminate = selected.size > 0 && !all.checked;
     void pump();
     paintBar();
@@ -205,21 +231,40 @@ export function resultsView(session: number, config: ResultOptions = {}): HTMLEl
   }
   function toggle(item: Item): void {
     if (!item.exportable) return;
-    if (!selected.delete(item.id)) selected.add(item.id);
+    if (selected.delete(item.id)) here--;
+    else { selected.add(item.id); here++; }
     paint();
   }
   async function toggleAll(): Promise<void> {
-    if (selected.size) selected.clear();
-    else for (const id of await api.matchIds(session, query)) selected.add(id);
+    await recount();
+    if (!matching) return;
+    const every = here === matching.size;
+    for (const id of matching) if (every) selected.delete(id); else selected.add(id);
+    here = every ? 0 : matching.size;
     paint();
+  }
+  async function recount(): Promise<void> {
+    if (matching) return;
+    const mine = version;
+    try {
+      const ids = new Set(await api.matchIds(session, { ...query }));
+      if (mine !== version) return;
+      matching = ids;
+      here = [...selected].filter((id) => ids.has(id)).length;
+      paint();
+    } catch (e) {
+      if (mine === version) fill(message, notice("error", t("The results could not be read"), errorText(e)));
+    }
   }
   function move(i: number): void {
     if (!matched) return;
     cursor = Math.max(0, Math.min(matched - 1, i));
     const size = rowHeight();
     const top = Math.floor(cursor / perRow()) * size;
-    if (top < body.scrollTop) body.scrollTop = top;
-    else if (body.clientHeight && top + size > body.scrollTop + body.clientHeight) body.scrollTop = top + size - body.clientHeight;
+    const by = squeeze();
+    const at = body.scrollTop * by;
+    if (top < at) body.scrollTop = top / by;
+    else if (body.clientHeight && top + size > at + body.clientHeight) body.scrollTop = (top + size - body.clientHeight) / by;
     body.setAttribute("aria-activedescendant", `r${session}-${cursor}`);
     paint();
     void show(itemAt(cursor));
@@ -265,15 +310,24 @@ export function resultsView(session: number, config: ResultOptions = {}): HTMLEl
 
   const exportBtn = button(config.exportTitle ?? t("Save selected"), () => void doExport(), "primary");
   const chosen = h("span", { class: "num", role: "status" });
-  const bar = h("div", { class: "select-bar" }, iconButton(t("Clear selection"), X, () => { selected.clear(); paint(); }), chosen, exportBtn);
+  const bar = h("div", { class: "select-bar" }, iconButton(t("Clear selection"), X, () => { selected.clear(); here = 0; paint(); }), chosen, exportBtn);
   function paintBar(): void {
-    chosen.textContent = selected.size ? t("{n} selected", { n: count(selected.size) }) : "";
+    const away = matching ? selected.size - here : 0;
+    chosen.textContent = !selected.size ? "" : away
+      ? t("{n} selected, {m} not in this list", { n: count(selected.size), m: count(away) }) : t("{n} selected", { n: count(selected.size) });
     bar.classList.toggle("open", selected.size > 0);
     bar.inert = selected.size === 0;
   }
   async function doExport(): Promise<void> {
     const dest = await api.pickFolder(t("Choose where to save"));
     if (!dest) return;
+    try {
+      const note = await api.checkSaving(session, null, dest);
+      if (note && !(await confirm(t("Save here anyway?"), note, t("Save here"), t("Choose another place")))) return void doExport();
+    } catch (e) {
+      fill(outcome, notice("error", t("Nothing was saved"), errorText(e)));
+      return;
+    }
     exportBtn.disabled = true;
     const r = await runJob(outcome, api.exportItems(session, [...selected], dest));
     exportBtn.disabled = false;
@@ -281,11 +335,13 @@ export function resultsView(session: number, config: ResultOptions = {}): HTMLEl
       fill(outcome, notice(r.state === "cancelled" ? "info" : "error", r.state === "cancelled" ? t("Saving was cancelled") : t("Nothing was saved"), r.error?.message));
       return;
     }
-    const { saved, failed, dest: where } = r.export;
-    fill(outcome, notice(failed.length ? "warn" : "info",
-      r.state === "cancelled" ? t("Cancelled after saving {n} items", { n: count(saved) }) : t("Saved and verified {n} items", { n: count(saved) }),
-      failed.length > 0 && h("details", {}, h("summary", {}, t("{n} could not be saved", { n: count(failed.length) })),
-        list(failed.slice(0, 200).map((f) => `${f.name}: ${f.reason}`))),
+    const { saved, failed, problems, dest: where } = r.export;
+    const lines = (title: string, entries: Failed[]) => entries.length > 0 && h("details", { open: entries.length < 6 }, h("summary", {}, title),
+      list([...entries.slice(0, 200).map((f) => `${f.name}: ${f.reason}`), ...(entries.length > 200 ? [t("and {n} more", { n: count(entries.length - 200) })] : [])]));
+    fill(outcome, notice(failed.length || problems.length ? "warn" : "info",
+      r.state === "cancelled" ? t("Cancelled after saving {n} items", { n: count(saved) }) : problems.length ? t("Saved {n} items", { n: count(saved) }) : t("Saved and verified {n} items", { n: count(saved) }),
+      lines(t("{n} could not be saved", { n: count(failed.length) }), failed),
+      lines(t("{n} were saved but are incomplete, damaged or doubtful", { n: count(problems.length) }), problems),
       button(t("Open folder"), () => void api.revealFolder(where))));
   }
 

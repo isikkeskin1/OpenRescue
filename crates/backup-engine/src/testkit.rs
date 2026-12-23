@@ -3,7 +3,7 @@
 //! Encryption calls the published crates directly and not this crate's own
 //! code, so that a mistake in one is not repeated in the other.
 
-use aes::cipher::{BlockModeEncrypt, KeyInit, KeyIvInit, block_padding::Pkcs7};
+use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyInit, KeyIvInit, block_padding::Pkcs7};
 use aes_kw::KwAes256;
 use plist::{Uid, Value};
 use rusqlite::Connection;
@@ -261,6 +261,23 @@ impl Fixture {
         self.root.join(&id[..2]).join(id)
     }
 
+    /// Decrypts the index, changes it and encrypts it again.
+    pub fn edit_encrypted_index(&self, edit: impl FnOnce(&Connection)) {
+        let index = self.root.join("Manifest.db");
+        let key = seeded("manifest key");
+        let mut raw = fs::read(&index).unwrap();
+        let plain = cbc::Decryptor::<aes::Aes256>::new(&key.into(), &[0; 16].into())
+            .decrypt_padded::<Pkcs7>(&mut raw)
+            .unwrap();
+        let copy = self.parent().join("edit.db");
+        fs::write(&copy, plain).unwrap();
+        let db = Connection::open(&copy).unwrap();
+        edit(&db);
+        db.close().unwrap();
+        fs::write(&index, cbc(&key, &fs::read(&copy).unwrap())).unwrap();
+        fs::remove_file(copy).unwrap();
+    }
+
     /// Changes the index of an unencrypted fixture.
     pub fn sql(&self, sql: &str) {
         let db = Connection::open(self.root.join("Manifest.db")).unwrap();
@@ -378,4 +395,21 @@ pub fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (u64, SystemTime, Vec<u8>)> {
         }
     }
     out
+}
+
+/// Links to a folder without needing special rights.
+pub fn link_dir(target: &Path, link: &Path) {
+    #[cfg(windows)]
+    {
+        // A junction needs no privilege, unlike a symbolic link.
+        let run = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(run.status.success());
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
 }

@@ -106,6 +106,93 @@ describe("storage", () => {
     $(".nav-home")!.click();
     expect(spy).toHaveBeenCalledWith(1);
   });
+  it("counts only what the search shows, and keeps the rest of the selection", async () => {
+    await openResults();
+    const all = $<HTMLInputElement>('[aria-label="Select all matching items"]')!;
+    const find = async (text: string, expected: string) => {
+      const search = $<HTMLInputElement>('input[type="search"]')!;
+      search.value = text;
+      search.dispatchEvent(new Event("input"));
+      await see(expected);
+    };
+    await find("IMG_0042", "1 of 5,000 items");
+    all.dispatchEvent(new Event("change"));
+    await see("1 selected");
+    expect(all.checked).toBe(true);
+    await find("IMG_004", "10 of 5,000 items");
+    await vi.waitFor(() => expect([all.checked, all.indeterminate]).toEqual([false, true]));
+    await find("IMG_0050", "1 of 5,000 items");
+    await see("1 selected, 1 not in this list");
+    all.dispatchEvent(new Event("change"));
+    await see("2 selected, 1 not in this list");
+    all.dispatchEvent(new Event("change"));
+    await see("1 selected, 1 not in this list");
+  });
+  it("squeezes lists that are taller than a browser can lay out", async () => {
+    const page = await api.query(1, { search: "", category: null, state: null, sort: "name", desc: false, offset: 0, limit: 200 });
+    api.query = async () => ({ ...page, matched: 1_000_000, total: 1_000_000 });
+    $(".nav-storage")!.click();
+    await see("CAMERA");
+    $('[aria-label="Choose CAMERA (E:)"]')!.click();
+    await see("How to look");
+    button("Start scan").click();
+    await see("1,000,000 items");
+    expect(parseInt($(".spacer")!.style.height)).toBe(15_000_000);
+    $('[role="grid"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    expect($('[role="grid"]')!.getAttribute("aria-activedescendant")).toBe("r1-999999");
+  });
+  it("does not call damaged files fine", async () => {
+    api.exportItems = async () => 77;
+    const job = api.job;
+    api.job = async (id) => id !== 77 ? job(id) : {
+      state: "done", stage: "", done: 1, total: 1, bytes: false, error: null, session: null, problems: [], warnings: [],
+      export: { saved: 1, dest: "D:\\", failed: [], problems: [{ name: "a.jpg", reason: "Only part of this file could be recovered." }] },
+    };
+    await openResults();
+    $('[aria-label="Select all matching items"]')!.dispatchEvent(new Event("change"));
+    await see("5,000 selected");
+    button("Save selected").click();
+    await see("Only part of this file could be recovered.");
+    expect(document.body.textContent).not.toContain("Saved and verified");
+  });
+  it("saves nothing into a refused folder", async () => {
+    await openResults();
+    api.checkSaving = () => Promise.reject({ code: "destination", message: "It is on the storage being recovered." });
+    const spy = vi.spyOn(api, "exportItems");
+    $('[aria-label="Select all matching items"]')!.dispatchEvent(new Event("change"));
+    await see("5,000 selected");
+    button("Save selected").click();
+    await see("It is on the storage being recovered.");
+    expect(spy).not.toHaveBeenCalled();
+  });
+  it("asks before leaving a running scan, and stops it", async () => {
+    let state: "running" | "cancelled" = "running";
+    api.scan = async () => 88;
+    api.cancel = vi.fn(async () => { state = "cancelled"; });
+    api.job = async () => ({ state, stage: "Reading", done: 1, total: 9, bytes: true, error: null, session: null, problems: [], warnings: [], export: null });
+    $(".nav-storage")!.click();
+    await see("CAMERA");
+    $('[aria-label="Choose CAMERA (E:)"]')!.click();
+    await see("How to look");
+    button("Start scan").click();
+    await see("Reading");
+    $(".nav-home")!.click();
+    await see("Stop what is running?");
+    button("Keep going").click();
+    await vi.waitFor(() => expect($("dialog")).toBeNull());
+    expect(api.cancel).not.toHaveBeenCalled();
+    $(".nav-home")!.click();
+    await see("Stop what is running?");
+    button("Stop and leave").click();
+    await see("What happened");
+    expect(api.cancel).toHaveBeenCalledWith(88);
+    await new Promise((r) => setTimeout(r, 300));
+  });
+  it("lets a drive be chosen that Windows cannot read", async () => {
+    $(".nav-storage")!.click();
+    await see("may still be scanned");
+    expect($<HTMLButtonElement>('[aria-label="Choose F:\\\\"]')!.disabled).toBe(false);
+  });
   it("reports failures from a job", async () => {
     api.scan = () => Promise.reject({ code: "io", message: "The drive was removed." });
     $(".nav-storage")!.click();
@@ -131,6 +218,25 @@ it("asks again after a wrong backup password", async () => {
   await see("That password did not open the backup");
   await submit("test");
   await see("Check backup");
+});
+
+it("frees records when the page is left", async () => {
+  api.openBackup = async () => 90;
+  api.backupRecords = async () => 91;
+  const job = api.job;
+  api.job = async (id) => id < 90 ? job(id) : {
+    state: "done", stage: "", done: 1, total: 1, bytes: false, error: null, session: id, problems: [], warnings: [], export: null,
+  };
+  api.backups = async () => [{ path: "b", device_name: "Phone", product_type: null, os_version: null, last_backup: null, encrypted: false, complete: true, problems: [] }];
+  const closed = vi.spyOn(api, "closeSession");
+  $(".nav-backups")!.click();
+  await see("Phone");
+  $('[aria-label="Open Phone"]')!.click();
+  await see("Check backup");
+  button("Messages").click();
+  await see("Save as a table");
+  $(".nav-home")!.click();
+  expect(closed.mock.calls.flat().sort()).toEqual([90, 91]);
 });
 
 it("disables an unauthorised Android device and says why", async () => {

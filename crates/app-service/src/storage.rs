@@ -2,16 +2,17 @@
 
 use crate::session::export_each;
 use crate::{Ctx, ExportSummary, Fault, Item, Outcome, Preview, Result, Session};
-use acquisition_engine::ImageOptions;
+use acquisition_engine::{ImageOptions, Phase};
 use base64::Engine;
 use carving_engine::CarveOptions;
-use device_manager::volumes::{RawVolume, list_volumes};
+use device_manager::volumes::{RawVolume, disk_number, list_volumes};
 use filesystem_engine::{list_partitions, scan as scan_filesystem};
 use rescue_core::{
-    Artifact, Confidence, Content, FileSource, ScanReport, Source, State, Window, check_destination,
+    Artifact, Confidence, Content, FileSource, Integrity, Provenance, ScanReport, Source, State,
+    Window, check_destination,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,8 +39,9 @@ pub struct VolumeView {
     pub label: String,
     pub filesystem: String,
     pub kind: device_manager::volumes::DriveKind,
-    pub total: u64,
-    pub free: u64,
+    /// `None` when Windows cannot read the drive. It may still be scanned.
+    pub total: Option<u64>,
+    pub free: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,13 +78,13 @@ fn open(target: &Target) -> Result<Opened> {
                 .file_name()
                 .map_or_else(|| "image".into(), |n| n.to_string_lossy().into_owned()),
             acquisition: "disk image",
-            volumes: vec![],
+            volumes: source_volumes(target),
         },
         Target::Volume { root } => Opened {
             source: Arc::new(RawVolume::open(root)?),
             label: root.clone(),
             acquisition: "direct read of the drive",
-            volumes: vec![PathBuf::from(root)],
+            volumes: source_volumes(target),
         },
     })
 }
@@ -95,8 +97,8 @@ pub fn volumes() -> Result<Vec<VolumeView>> {
             label: v.label.unwrap_or_default(),
             filesystem: v.filesystem.unwrap_or_default(),
             kind: v.kind,
-            total: v.total.unwrap_or(0),
-            free: v.free.unwrap_or(0),
+            total: v.total,
+            free: v.free,
         })
         .collect())
 }
@@ -138,6 +140,43 @@ fn first_byte(a: &Artifact) -> Option<u64> {
     }
 }
 
+/// Drops content finds that are already known by name. A stale directory entry
+/// must not hide a better find at the same place, so when in doubt both stay.
+fn without_known(carved: Vec<Artifact>, named: &[Artifact]) -> Vec<Artifact> {
+    let mut starts: HashMap<u64, Vec<&Artifact>> = HashMap::new();
+    let mut live = Vec::new();
+    for a in named.iter().filter(|a| is_exportable(a)) {
+        if let Some(b) = first_byte(a) {
+            starts.entry(b).or_default().push(a);
+        }
+        if a.provenance.state == State::Existing
+            && let Content::Extents(list) = &a.content
+        {
+            live.extend(list.iter().filter_map(|e| Some((e.offset?, e.len))));
+        }
+    }
+    live.sort_unstable();
+    carved
+        .into_iter()
+        .filter(|c| {
+            let Some(at) = first_byte(c) else {
+                return true;
+            };
+            // Inside a file that was never deleted, such as a picture in a
+            // database.
+            let i = live.partition_point(|(start, _)| *start <= at);
+            if i > 0 && at - live[i - 1].0 < live[i - 1].1 {
+                return false;
+            }
+            !starts.get(&at).into_iter().flatten().any(|n| {
+                n.provenance.confidence > Confidence::Low
+                    && n.size >= c.size
+                    && category(&n.name) == category(&c.name)
+            })
+        })
+        .collect()
+}
+
 pub fn scan(target: &Target, options: ScanOptions, ctx: &Ctx) -> Result<Outcome> {
     let o = open(target)?;
     let whole: &dyn Source = &*o.source;
@@ -145,6 +184,9 @@ pub fn scan(target: &Target, options: ScanOptions, ctx: &Ctx) -> Result<Outcome>
     let mut report = ScanReport::default();
     report.warnings.append(&mut table.warnings);
     let mut parts = table.partitions;
+    let mut problems = Vec::new();
+    let mut first_error = None;
+    let mut read = 0;
     if let Some(want) = options.partition {
         parts.retain(|p| p.index == want);
         if parts.is_empty() {
@@ -175,6 +217,7 @@ pub fn scan(target: &Target, options: ScanOptions, ctx: &Ctx) -> Result<Outcome>
                     for a in &mut found.artifacts {
                         shift(a, p.start);
                     }
+                    read += 1;
                     report.artifacts.append(&mut found.artifacts);
                     report.warnings.append(&mut found.warnings);
                 }
@@ -182,9 +225,19 @@ pub fn scan(target: &Target, options: ScanOptions, ctx: &Ctx) -> Result<Outcome>
                     return Err(rescue_core::Error::Cancelled.into());
                 }
                 // One damaged partition must not hide the others.
-                Err(e) => report.warnings.push(format!("{label}: {e}")),
+                Err(e) => {
+                    problems.push(format!("{label} could not be read: {e}"));
+                    first_error.get_or_insert(e);
+                }
             }
         }
+    }
+    // "Nothing was found" would be untrue when nothing could be read.
+    if read == 0
+        && !options.carve
+        && let Some(e) = first_error
+    {
+        return Err(e.into());
     }
     if options.carve {
         let job = ctx.stage("Searching by content", true);
@@ -193,27 +246,26 @@ pub fn scan(target: &Target, options: ScanOptions, ctx: &Ctx) -> Result<Outcome>
             _ => (0, whole.len()),
         };
         let window = Window::new(whole, start, len);
-        let mut found = carving_engine::carve(
-            &window,
-            &o.label,
-            o.acquisition,
-            &CarveOptions::default(),
-            &job,
-        )?;
-        // The same file found by name is the better result, unless its data is doubtful.
-        let named: HashSet<u64> = report
-            .artifacts
-            .iter()
-            .filter(|a| a.provenance.confidence > Confidence::Low)
-            .filter_map(first_byte)
-            .collect();
-        for mut a in found.artifacts {
-            shift(&mut a, start);
-            if first_byte(&a).is_none_or(|b| !named.contains(&b)) {
-                report.artifacts.push(a);
+        let options = CarveOptions::default();
+        match carving_engine::carve(&window, &o.label, o.acquisition, &options, &job) {
+            Ok(mut found) => {
+                for a in &mut found.artifacts {
+                    shift(a, start);
+                }
+                let mut new = without_known(found.artifacts, &report.artifacts);
+                report.artifacts.append(&mut new);
+                report.warnings.append(&mut found.warnings);
             }
+            // What was found by name is still worth showing.
+            Err(e) if read > 0 => problems.push(match e {
+                rescue_core::Error::Cancelled => {
+                    "The search by content was stopped, so only files found by name are listed."
+                        .into()
+                }
+                e => format!("The search by content failed: {e}"),
+            }),
+            Err(e) => return Err(e.into()),
         }
-        report.warnings.append(&mut found.warnings);
     }
     if !options.existing {
         report
@@ -221,6 +273,7 @@ pub fn scan(target: &Target, options: ScanOptions, ctx: &Ctx) -> Result<Outcome>
             .retain(|a| a.provenance.state != State::Existing);
     }
     Ok(Outcome {
+        problems,
         warnings: report.warnings,
         session: Some(Arc::new(ScanSession::new(
             o.source,
@@ -250,20 +303,65 @@ pub fn image(target: &Target, out: &Path, ctx: &Ctx) -> Result<Outcome> {
         ));
     }
     let job = ctx.stage("Copying to an image", true);
-    let r = acquisition_engine::image(&*o.source, out, &ImageOptions::default(), &job)?;
+    let mut phase = |p| {
+        let text = match p {
+            Phase::Damaged => "Trying the damaged areas again",
+            Phase::Verify => "Checking the image",
+        };
+        ctx.stage(text, true)
+    };
+    let options = ImageOptions::default();
+    let r = acquisition_engine::image(&*o.source, out, &options, &job, &mut phase)?;
     let bad: u64 = r.unreadable.iter().map(|b| b.len).sum();
-    let mut warnings = Vec::new();
+    let mut problems = Vec::new();
     if bad > 0 {
-        warnings.push(format!(
+        problems.push(format!(
             "{bad} bytes in {} places could not be read. They are zeros in the image and are \
              listed in the .ormap file beside it.",
             r.unreadable.len()
         ));
     }
     Ok(Outcome {
-        warnings,
+        problems,
         ..Default::default()
     })
+}
+
+/// Drive letter of a path, as a root such as `E:\\`.
+fn drive_root(path: &Path) -> Option<String> {
+    let abs = std::path::absolute(path).ok()?;
+    let text = abs
+        .to_str()?
+        .trim_start_matches(r"\\?\")
+        .to_ascii_uppercase();
+    let mut chars = text.chars();
+    match (chars.next()?, chars.next()?) {
+        (c, ':') if c.is_ascii_alphabetic() => Some(format!("{c}:\\")),
+        _ => None,
+    }
+}
+
+/// Checks where a user wants to save. An error means it is refused; text means
+/// it is allowed but unwise.
+pub fn check_saving(sources: &[PathBuf], dest: &Path) -> Result<Option<String>> {
+    check_destination(dest, sources)?;
+    let disk = |p: &Path| disk_number(&drive_root(p)?);
+    let to = disk(dest);
+    Ok(
+        (to.is_some() && sources.iter().any(|s| disk(s) == to)).then(|| {
+            "This folder is on the same physical disk as the drive you are recovering, only on \
+         another partition. If that disk is failing, saving here can make it worse. A different \
+         disk is safer."
+                .into()
+        }),
+    )
+}
+
+pub fn source_volumes(target: &Target) -> Vec<PathBuf> {
+    match target {
+        Target::Image { .. } => vec![],
+        Target::Volume { root } => vec![root.into()],
+    }
 }
 
 fn free_space(path: &Path) -> Option<u64> {
@@ -297,16 +395,19 @@ pub fn category(name: &str) -> &'static str {
 pub const PREVIEW_LIMIT: u64 = 24 << 20;
 
 /// Decides from content, because a recovered name may not match its data.
-pub fn preview_bytes(name: &str, data: Vec<u8>, size: u64) -> Preview {
-    let mime = match data.as_slice() {
+fn picture(name: &str, data: &[u8]) -> Option<&'static str> {
+    match data {
         [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
         [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
         [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
         [b'B', b'M', ..] if category(name) == "Photos" => Some("image/bmp"),
         d if d.len() > 12 && &d[..4] == b"RIFF" && &d[8..12] == b"WEBP" => Some("image/webp"),
         _ => None,
-    };
-    if let Some(mime) = mime {
+    }
+}
+
+pub fn preview_bytes(name: &str, data: Vec<u8>, size: u64) -> Preview {
+    if let Some(mime) = picture(name, &data) {
         if size > PREVIEW_LIMIT {
             return none("This picture is too large to preview. It can still be saved.");
         }
@@ -344,6 +445,28 @@ struct ScanSession {
 }
 
 impl ScanSession {
+    fn start_of(&self, a: &Artifact, limit: u64) -> Result<Vec<u8>> {
+        let mut left = a.size.min(limit) as usize;
+        let mut data = Vec::new();
+        match &a.content {
+            Content::Inline(d) => data.extend_from_slice(&d[..left]),
+            Content::Extents(list) => {
+                for e in list {
+                    if left == 0 {
+                        break;
+                    }
+                    let n = e.len.min(left as u64) as usize;
+                    match e.offset {
+                        Some(o) => data.extend(self.source.read_vec(o, n)?),
+                        None => data.resize(data.len() + n, 0),
+                    }
+                    left -= n;
+                }
+            }
+        }
+        Ok(data)
+    }
+
     fn new(source: Arc<dyn Source>, volumes: Vec<PathBuf>, artifacts: Vec<Artifact>) -> Self {
         let items = artifacts
             .iter()
@@ -366,6 +489,17 @@ impl ScanSession {
     }
 }
 
+/// What a user has to know about a file that was saved although it is not whole.
+pub(crate) fn doubt(p: &Provenance) -> Option<String> {
+    let text = match (p.integrity, p.confidence) {
+        (Integrity::Partial, _) => "Only part of this file could be recovered.",
+        (Integrity::Corrupt, _) => "The content of this file is damaged.",
+        (_, Confidence::Low) => "Some of its content may belong to another file.",
+        _ => return None,
+    };
+    Some(text.into())
+}
+
 /// Engines list files whose data is out of reach, such as encrypted ones, with
 /// no content, so that the user learns they exist.
 fn is_exportable(a: &Artifact) -> bool {
@@ -386,25 +520,10 @@ impl Session for ScanSession {
         if !is_exportable(a) {
             return Ok(none("The content of this file cannot be recovered."));
         }
-        let limit = if category(&a.name) == "Photos" {
-            PREVIEW_LIMIT
-        } else {
-            8192
-        };
-        let mut left = a.size.min(limit) as usize;
-        let mut data = Vec::new();
-        match &a.content {
-            Content::Inline(d) => data.extend_from_slice(&d[..left]),
-            Content::Extents(list) => {
-                for e in list {
-                    let n = e.len.min(left as u64) as usize;
-                    match e.offset {
-                        Some(o) => data.extend(self.source.read_vec(o, n)?),
-                        None => data.resize(data.len() + n, 0),
-                    }
-                    left -= n;
-                }
-            }
+        let mut data = self.start_of(a, 8192)?;
+        // The name can be missing or wrong, so the content decides.
+        if picture(&a.name, &data).is_some() && a.size <= PREVIEW_LIMIT {
+            data = self.start_of(a, PREVIEW_LIMIT)?;
         }
         Ok(preview_bytes(&a.name, data, a.size))
     }
@@ -417,9 +536,12 @@ impl Session for ScanSession {
             ctx,
             |i, to, job| {
                 to.export(&*self.source, &self.artifacts[i], job)?;
-                Ok(())
+                Ok(doubt(&self.artifacts[i].provenance))
             },
         )
+    }
+    fn volumes(&self) -> &[PathBuf] {
+        &self.volumes
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self

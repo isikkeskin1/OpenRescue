@@ -50,7 +50,8 @@ pub(super) fn png(r: &mut Reader, start: u64) -> Option<Found> {
             }
             let len = pos - start;
             return Some(match first_bad {
-                None => Found::whole(Kind::Png, len, Confidence::Verified)
+                None => Found::whole(Kind::Png, len)
+                    .proven(Confidence::Verified)
                     .note("Every chunk checksum matches."),
                 Some(skip) => Found {
                     integrity: Integrity::Corrupt,
@@ -76,7 +77,7 @@ pub(super) fn gif(r: &mut Reader, start: u64) -> Option<Found> {
     loop {
         match r.u8(pos) {
             Some(0x3b) if frames > 0 => {
-                return Some(Found::whole(Kind::Gif, pos + 1 - start, Confidence::High));
+                return Some(Found::whole(Kind::Gif, pos + 1 - start));
             }
             Some(0x21) => {
                 if !matches!(r.u8(pos + 1), Some(0x01 | 0xf9 | 0xfe | 0xff)) {
@@ -180,7 +181,8 @@ pub(super) fn bmp(r: &mut Reader, start: u64) -> Option<Found> {
         return (len > data).then(|| Found::cut(Kind::Bmp, len, data));
     }
     Some(
-        Found::whole(Kind::Bmp, size, Confidence::Medium)
+        Found::whole(Kind::Bmp, size)
+            .checked(data)
             .note("The length comes from the header; pixel data has no checksum."),
     )
 }

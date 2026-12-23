@@ -4,12 +4,12 @@ use crate::query::confidence_key;
 use crate::table::{Record, TableSession};
 use crate::{Ctx, Item, Outcome, Result};
 use database_engine::{
-    Attribution, FoundIn, RecoverOptions, RecoveredRow, RowState, Value, recover,
+    Attribution, FoundIn, RecoverOptions, RecoveredRow, RowState, Sidecars, Value, recover,
 };
 use rescue_core::{FileSource, Source};
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const LIMITS: RecoverOptions = RecoverOptions {
@@ -20,16 +20,18 @@ const LIMITS: RecoverOptions = RecoverOptions {
 
 pub fn open(path: &Path, ctx: &Ctx) -> Result<Outcome> {
     let db = FileSource::open(path)?;
-    let mut wal_path = OsString::from(path);
-    wal_path.push("-wal");
-    let wal_path = std::path::PathBuf::from(wal_path);
-    let wal = if wal_path.is_file() {
-        Some(FileSource::open(&wal_path)?)
-    } else {
-        None
-    };
+    let wal = beside(path, "-wal")?;
+    let journal = beside(path, "-journal")?;
     let job = ctx.stage("Reading the database", false);
-    let found = recover(&db, wal.as_ref().map(|w| w as &dyn Source), &LIMITS, &job)?;
+    let found = recover(
+        &db,
+        Sidecars {
+            wal: wal.as_ref().map(|f| f as &dyn Source),
+            journal: journal.as_ref().map(|f| f as &dyn Source),
+        },
+        &LIMITS,
+        &job,
+    )?;
 
     let columns: HashMap<&str, Vec<String>> = found
         .analysis
@@ -90,7 +92,19 @@ pub fn open(path: &Path, ctx: &Ctx) -> Result<Outcome> {
     Ok(Outcome {
         session: Some(Arc::new(TableSession::new(items, records))),
         warnings,
-        export: None,
+        ..Default::default()
+    })
+}
+
+/// A file that `SQLite` keeps next to the database, if there is one.
+fn beside(path: &Path, suffix: &str) -> Result<Option<FileSource>> {
+    let mut name = OsString::from(path);
+    name.push(suffix);
+    let path = PathBuf::from(name);
+    Ok(if path.is_file() {
+        Some(FileSource::open(&path)?)
+    } else {
+        None
     })
 }
 
@@ -176,6 +190,7 @@ fn item(id: usize, row: &RecoveredRow, table: &str) -> Item {
             FoundIn::Freeblock | FoundIn::Unallocated => "free space inside a page",
             FoundIn::BeyondEnd => "after the end of the database",
             FoundIn::ReplacedPage => "older copy of a page",
+            FoundIn::UncommittedPage => "change that was never finished",
             FoundIn::WalFrame { .. } => "write-ahead log",
         }
         .into(),

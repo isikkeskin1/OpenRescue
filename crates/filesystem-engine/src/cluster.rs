@@ -251,9 +251,26 @@ struct Walker<'v, 'a, F> {
     budget: PathBudget,
     skipped_dirs: u64,
     bad_reads: u64,
+    /// Existing folders that could not be read to their end: the first few
+    /// paths, and how many there are.
+    broken: Vec<String>,
+    broken_count: u64,
 }
 
+const MAX_NAMED_FOLDERS: usize = 10;
+
 impl<F: Format> Walker<'_, '_, F> {
+    fn note_broken(&mut self, path: &str) {
+        self.broken_count += 1;
+        if self.broken.len() < MAX_NAMED_FOLDERS {
+            self.broken.push(if path.is_empty() {
+                "the main folder".into()
+            } else {
+                format!("\"{}\"", path.chars().take(200).collect::<String>())
+            });
+        }
+    }
+
     fn feed_all(
         &self,
         data: &[u8],
@@ -274,6 +291,8 @@ impl<F: Format> Walker<'_, '_, F> {
         let limit = dir.len.unwrap_or(u64::MAX);
         let mut read = 0u64;
         let mut nth = dir.nth;
+        // Stays false when the walk stops before a proper end of the folder.
+        let mut complete = false;
         while read < limit && self.vol.valid(c) && !self.visited.get(c.into()) {
             self.job.check()?;
             if dir.deleted && !self.vol.is_free(c) {
@@ -291,6 +310,7 @@ impl<F: Format> Walker<'_, '_, F> {
             match data {
                 Some(d) => {
                     if self.feed_all(&d, &mut pending, dir.deleted, &mut out) {
+                        complete = true;
                         break;
                     }
                 }
@@ -309,9 +329,16 @@ impl<F: Format> Walker<'_, '_, F> {
                     // Deletion cleared the links; the next cluster is a guess
                     // that `accepts` has to confirm.
                     _ if dir.deleted => c + 1,
-                    _ => break,
+                    Link::End => {
+                        complete = dir.len.is_none();
+                        break;
+                    }
+                    Link::Free | Link::Bad => break,
                 }
             };
+        }
+        if !dir.deleted && !complete && read < limit {
+            self.note_broken(&dir.path);
         }
         Ok(out)
     }
@@ -320,6 +347,10 @@ impl<F: Format> Walker<'_, '_, F> {
         let mut queue = VecDeque::from([start]);
         while let Some(dir) = queue.pop_front() {
             if self.visited.get(dir.first.into()) {
+                // Two folders cannot share a cluster, so one entry is wrong.
+                if !dir.deleted {
+                    self.note_broken(&dir.path);
+                }
                 continue;
             }
             let items = self.read_dir(&dir)?;
@@ -345,6 +376,9 @@ impl<F: Format> Walker<'_, '_, F> {
                 continue;
             }
             if !self.vol.valid(item.first) {
+                if !item.deleted {
+                    self.note_broken(&join(&dir.path, &item.name));
+                }
                 continue;
             }
             let path = self.budget.join(&dir.path, &item.name);
@@ -471,6 +505,8 @@ pub fn scan<F: Format>(
         budget: PathBudget::new(),
         skipped_dirs: 0,
         bad_reads: 0,
+        broken: Vec::new(),
+        broken_count: 0,
     };
     let top = Dir {
         first: 0,
@@ -509,6 +545,18 @@ pub fn scan<F: Format>(
             w.bad_reads
         ));
     }
+    for path in &w.broken {
+        warnings.push(format!(
+            "The record of where {path} is stored is damaged, so the folder could not be read to \
+             its end. Files listed after that point are missing from the results."
+        ));
+    }
+    let unnamed = w.broken_count - w.broken.len() as u64;
+    if unnamed > 0 {
+        warnings.push(format!(
+            "{unnamed} more folders are damaged in the same way and are incomplete."
+        ));
+    }
     if w.skipped_dirs > 0 {
         warnings.push(format!(
             "{} folders were nested too deeply and were not opened.",
@@ -525,6 +573,10 @@ pub fn scan<F: Format>(
     let (found, budget) = (w.found, w.budget);
     judge(cx, vol, F::NAME, found, budget, warnings)
 }
+
+/// Many deleted entries can name one fragmented file, and each result holds
+/// its own list of pieces. This bounds what the repeats may take.
+const MAX_COPIED_EXTENTS: usize = 1 << 19;
 
 fn judge(
     cx: &Context,
@@ -544,6 +596,7 @@ fn judge(
     let mut claimed_live = Bitmap::new(bits);
     let mut claimed_dead = Bitmap::new(bits);
     let mut chains: HashMap<(u32, u64), Option<Vec<Extent>>> = HashMap::new();
+    let (mut copies_left, mut repeats) = (MAX_COPIED_EXTENTS, 0u64);
     let mut runs = Vec::new();
     let mut items: Vec<Artifact> = Vec::new();
     // Entries for the same content under several names, left by renames, share
@@ -598,7 +651,7 @@ fn judge(
                 still_there += 1;
                 continue;
             }
-            if i.size > 0 && need > 0 && room == 0 {
+            if i.size > 0 && room == 0 {
                 no_place += 1;
                 continue;
             }
@@ -607,7 +660,15 @@ fn judge(
                 if vol.width == Width::Ex && !i.contiguous && need > 1 {
                     // exFAT may leave the links of a deleted fragmented file.
                     chain = match chains.get(&(i.first, need)) {
-                        Some(known) => known.clone(),
+                        Some(known) => {
+                            let cost = known.as_ref().map_or(0, Vec::len);
+                            if cost > copies_left {
+                                repeats += 1;
+                                continue;
+                            }
+                            copies_left -= cost;
+                            known.clone()
+                        }
                         None => {
                             let (list, n, stop) =
                                 vol.follow(i.first, need, &mut claimed_dead, cx.job)?;
@@ -687,7 +748,20 @@ fn judge(
         if i.weak {
             j.confidence = Confidence::Low;
         }
-        let (extents, got) = fit(extents, i.valid, i.size, cx.src.len());
+        // FAT and exFAT have no holes, so a file is never larger than the
+        // volume and always has a first cluster. Without both there is no
+        // reason to believe in a tail of zeros.
+        let held = u64::from(vol.count) * vol.cluster;
+        let reach = if i.size > held || room == 0 {
+            i.valid
+        } else {
+            i.size
+        };
+        if i.size > held {
+            j.notes
+                .push("Its recorded size is larger than the space in this source.".into());
+        }
+        let (extents, got) = fit(extents, i.valid, reach, cx.src.len());
         let size = if got < i.size {
             j.integrity = if got == 0 {
                 Integrity::Corrupt
@@ -745,6 +819,12 @@ fn judge(
         warnings.push(format!(
             "{still_there} deleted entries were left out because the same file still exists under \
              another name or in another folder."
+        ));
+    }
+    if repeats > 0 {
+        warnings.push(format!(
+            "{repeats} deleted entries were left out because they point to the same content as \
+             other results, and there were too many to list."
         ));
     }
     if no_place > 0 {

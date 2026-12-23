@@ -2,7 +2,6 @@
 
 use rescue_core::{Confidence, Integrity, Provenance, State};
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize)]
@@ -108,19 +107,21 @@ pub enum Preview {
 
 const MAX_PAGE: usize = 1000;
 
-fn matching<'a>(items: &'a [Item], q: &Query) -> Vec<&'a Item> {
+fn matching(items: &[Item], q: &Query) -> Vec<usize> {
     let needle = q.search.trim().to_lowercase();
     items
         .iter()
-        .filter(|i| q.category.as_ref().is_none_or(|c| *c == i.category))
-        .filter(|i| q.state.as_ref().is_none_or(|s| s == i.state))
-        .filter(|i| {
+        .enumerate()
+        .filter(|(_, i)| q.category.as_ref().is_none_or(|c| *c == i.category))
+        .filter(|(_, i)| q.state.as_ref().is_none_or(|s| s == i.state))
+        .filter(|(_, i)| {
             needle.is_empty()
                 || i.name.to_lowercase().contains(&needle)
                 || i.path
                     .as_ref()
                     .is_some_and(|p| p.to_lowercase().contains(&needle))
         })
+        .map(|(n, _)| n)
         .collect()
 }
 
@@ -131,37 +132,73 @@ fn rank(c: &str) -> u8 {
         .unwrap_or(0) as u8
 }
 
-pub fn run(items: &[Item], q: &Query) -> ResultPage {
-    let mut found = matching(items, q);
-    let by = |a: &&Item, b: &&Item| -> Ordering {
-        let o = match q.sort {
-            SortKey::Name => a.name.cmp(&b.name),
-            SortKey::Size => a.size.cmp(&b.size),
-            SortKey::Modified => a.modified.cmp(&b.modified),
-            SortKey::State => a.state.cmp(b.state),
-            SortKey::Confidence => rank(a.confidence).cmp(&rank(b.confidence)),
-        };
-        if q.desc { o.reverse() } else { o }
-    };
-    // Stable, so equal keys keep the order in which they were found.
-    found.sort_by(by);
-    let mut categories = BTreeMap::new();
-    let mut states = BTreeMap::new();
-    for i in items {
-        *categories.entry(i.category.clone()).or_insert(0) += 1;
-        *states.entry(i.state.to_string()).or_insert(0) += 1;
+/// Everything in a query that decides which items match, and their order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewKey(String, Option<String>, Option<String>, SortKey, bool);
+
+impl Query {
+    pub fn view_key(&self) -> ViewKey {
+        ViewKey(
+            self.search.clone(),
+            self.category.clone(),
+            self.state.clone(),
+            self.sort,
+            self.desc,
+        )
     }
-    ResultPage {
-        total: items.len(),
-        matched: found.len(),
-        items: found
-            .into_iter()
-            .skip(q.offset)
-            .take(q.limit.min(MAX_PAGE))
-            .cloned()
-            .collect(),
-        categories: categories.into_iter().collect(),
-        states: states.into_iter().collect(),
+}
+
+/// The matching items of a session in order, ready to be read page by page.
+pub struct View {
+    order: Vec<usize>,
+    categories: Vec<(String, usize)>,
+    states: Vec<(String, usize)>,
+}
+
+impl View {
+    pub fn new(items: &[Item], q: &Query) -> Self {
+        let mut order = matching(items, q);
+        // Stable, so equal keys keep the order in which they were found.
+        order.sort_by(|&a, &b| {
+            let (a, b) = (&items[a], &items[b]);
+            let o = match q.sort {
+                SortKey::Name => a.name.cmp(&b.name),
+                SortKey::Size => a.size.cmp(&b.size),
+                SortKey::Modified => a.modified.cmp(&b.modified),
+                SortKey::State => a.state.cmp(b.state),
+                SortKey::Confidence => rank(a.confidence).cmp(&rank(b.confidence)),
+            };
+            if q.desc { o.reverse() } else { o }
+        });
+        let mut categories: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut states: BTreeMap<&str, usize> = BTreeMap::new();
+        for i in items {
+            *categories.entry(&i.category).or_insert(0) += 1;
+            *states.entry(i.state).or_insert(0) += 1;
+        }
+        let owned = |m: BTreeMap<&str, usize>| m.into_iter().map(|(k, n)| (k.into(), n)).collect();
+        Self {
+            order,
+            categories: owned(categories),
+            states: owned(states),
+        }
+    }
+
+    /// `items` must be the ones the view was made from.
+    pub fn page(&self, items: &[Item], offset: usize, limit: usize) -> ResultPage {
+        ResultPage {
+            total: items.len(),
+            matched: self.order.len(),
+            items: self
+                .order
+                .iter()
+                .skip(offset)
+                .take(limit.min(MAX_PAGE))
+                .map(|&i| items[i].clone())
+                .collect(),
+            categories: self.categories.clone(),
+            states: self.states.clone(),
+        }
     }
 }
 
@@ -169,6 +206,7 @@ pub fn run(items: &[Item], q: &Query) -> ResultPage {
 pub fn ids(items: &[Item], q: &Query) -> Vec<String> {
     matching(items, q)
         .into_iter()
+        .map(|i| &items[i])
         .filter(|i| i.exportable)
         .map(|i| i.id.clone())
         .collect()

@@ -9,7 +9,9 @@ mod common;
 mod testkit;
 
 use app_service::storage::{self, ScanOptions, Target};
-use app_service::{Ctx, Outcome, Preview, Session, backup, database};
+use app_service::{
+    Ctx, Outcome, Preview, Query, Session, Sessions, backup, database, query::SortKey,
+};
 use common::{Volume, fat::FatVolume};
 use std::collections::BTreeMap;
 use std::fs;
@@ -141,6 +143,138 @@ fn a_disk_image_is_scanned_and_saved() {
         s.items().iter().filter(|i| i.category == "Photos").count(),
         2
     );
+}
+
+const EVERYTHING: ScanOptions = ScanOptions {
+    partition: None,
+    undelete: true,
+    carve: true,
+    existing: true,
+};
+
+#[test]
+fn an_old_entry_does_not_hide_the_picture_now_at_its_place() {
+    // The deleted entry is shorter than what lies there now.
+    let mut v = FatVolume::new(16, 5000, 1);
+    let old = v.add(0, "old note.txt", &PNG1[..100]);
+    v.delete(old);
+    let mut volume = v.image();
+    let at = volume.windows(100).position(|w| w == &PNG1[..100]).unwrap();
+    volume[at..at + PNG1.len()].copy_from_slice(PNG1);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("card.img");
+    fs::write(&path, volume).unwrap();
+    let o = storage::scan(&Target::Image { path }, EVERYTHING, &Ctx::default()).unwrap();
+    let s = session(o);
+    let found = s.items().iter().find(|i| i.state == "carved").unwrap();
+    assert_eq!(found.size, Some(PNG1.len() as u64));
+}
+
+#[test]
+fn folders_are_kept_and_pictures_without_an_extension_are_shown() {
+    let mut v = FatVolume::new(16, 5000, 1);
+    let folder = v.mkdir(0, "Trip 1");
+    // Longer than the start that decides what the file is.
+    let mut big = PNG1.to_vec();
+    big.resize(20_000, 0);
+    v.add(folder, "picture", &big);
+    v.add(0, "picture", PNG2);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("card.img");
+    fs::write(&path, v.image()).unwrap();
+    let names = ScanOptions {
+        carve: false,
+        ..EVERYTHING
+    };
+    let s = session(storage::scan(&Target::Image { path }, names, &Ctx::default()).unwrap());
+    let inside = (0..s.items().len())
+        .find(|&i| s.items()[i].size == Some(20_000))
+        .unwrap();
+    let Preview::Image { data, .. } = s.preview(inside).unwrap() else {
+        panic!("a picture expected")
+    };
+    assert_eq!(data.len(), 20_000usize.div_ceil(3) * 4);
+    let out = dir.path().join("out");
+    let all: Vec<usize> = (0..s.items().len())
+        .filter(|&i| s.items()[i].exportable && s.items()[i].name == "picture")
+        .collect();
+    let r = s.export(&all, &out, &Ctx::default()).unwrap();
+    assert_eq!((r.failed, r.problems), (vec![], vec![]));
+    assert_eq!(fs::read(out.join("Trip 1").join("picture")).unwrap(), big);
+    assert_eq!(fs::read(out.join("picture")).unwrap(), PNG2);
+}
+
+#[test]
+fn an_unreadable_partition_is_an_error_not_an_empty_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("card.img");
+    // The boot sector is recognised, but the volume behind it is cut off.
+    let mut content = disk();
+    content.truncate(129 * 512);
+    fs::write(&path, content).unwrap();
+    let names = ScanOptions {
+        carve: false,
+        ..EVERYTHING
+    };
+    match storage::scan(&Target::Image { path }, names, &Ctx::default()) {
+        Err(_) => {}
+        Ok(o) => assert!(
+            !(o.problems.is_empty() && o.warnings.is_empty()),
+            "an empty result without a reason"
+        ),
+    }
+}
+
+#[test]
+fn a_damaged_backup_file_is_not_called_fine() {
+    let f = Fixture::encrypted();
+    let (domain, path, _) = f
+        .files
+        .iter()
+        .find(|(_, _, d)| d.len() > 32)
+        .expect("a file with several blocks");
+    let on_disk = f.on_disk(domain, path);
+    let data = fs::read(&on_disk).unwrap();
+    fs::write(&on_disk, &data[..data.len() - 16]).unwrap();
+    let password = Some(backup::Password::new(PASSWORD.into()));
+    let s = session(backup::open(&f.root, password, &Ctx::default()).unwrap());
+    let all: Vec<usize> = (0..s.items().len()).collect();
+    let out = f.parent().join("out");
+    let r = s.export(&all, &out, &Ctx::default()).unwrap();
+    assert_eq!(r.failed.len() + r.problems.len(), 1, "{r:?}");
+}
+
+#[test]
+fn pages_of_a_view_match_a_fresh_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("card.img");
+    fs::write(&path, disk()).unwrap();
+    let s = session(storage::scan(&Target::Image { path }, EVERYTHING, &Ctx::default()).unwrap());
+    let sessions = Sessions::default();
+    let id = sessions.add(s.clone());
+    let mut q = Query {
+        search: String::new(),
+        category: None,
+        state: None,
+        sort: SortKey::Size,
+        desc: true,
+        offset: 0,
+        limit: 2,
+    };
+    let ids = |p: app_service::ResultPage| p.items.into_iter().map(|i| i.id).collect::<Vec<_>>();
+    let first = ids(sessions.query(id, &q).unwrap());
+    q.offset = 2;
+    let second = ids(sessions.query(id, &q).unwrap());
+    q.offset = 0;
+    q.limit = 4;
+    assert_eq!(
+        ids(sessions.query(id, &q).unwrap()),
+        [first, second].concat()
+    );
+    q.search = "holiday".into();
+    assert_eq!(sessions.query(id, &q).unwrap().matched, 1);
+    sessions.close(id);
+    assert!(sessions.query(id, &q).is_err());
 }
 
 #[test]

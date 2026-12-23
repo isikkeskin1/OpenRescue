@@ -1,10 +1,10 @@
-use acquisition_engine::{BadRange, ImageOptions, ImageReport, image, map_path};
+use acquisition_engine::{BadRange, ImageOptions, ImageReport, Phase, map_path};
 use rescue_core::{Error, Job, MemorySource, Result, Source};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -41,6 +41,13 @@ impl Faulty {
     }
 }
 
+fn slice_at(data: &[u8], offset: u64, buf: &mut [u8]) -> Result<usize> {
+    let rest = &data[offset as usize..];
+    let n = rest.len().min(buf.len());
+    buf[..n].copy_from_slice(&rest[..n]);
+    Ok(n)
+}
+
 impl Source for Faulty {
     fn len(&self) -> u64 {
         self.data.len() as u64
@@ -74,8 +81,12 @@ impl Source for Faulty {
         }
         // Short reads, as real devices may give.
         let n = buf.len().min(3000);
-        MemorySource(self.data.clone()).read_at(offset, &mut buf[..n])
+        slice_at(&self.data, offset, &mut buf[..n])
     }
+}
+
+fn image(src: &dyn Source, out: &Path, opts: &ImageOptions, job: &Job) -> Result<ImageReport> {
+    acquisition_engine::image(src, out, opts, job, &mut |_| job.child())
 }
 
 fn options() -> ImageOptions {
@@ -185,17 +196,108 @@ fn interruption_resumes_without_rereading() {
     assert_eq!(fs::read(dir.out()).unwrap(), expected);
     // Beyond the MiB read to confirm the source, finished data is left alone.
     let finished = (1u64 << 20) + 65_536..2 << 20;
-    assert!(
-        !src.reads
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|r| finished.contains(r))
-    );
+    // Apart from small samples: reading it all again would take 350 reads.
+    let read = src.reads.lock().unwrap().clone();
+    let again = read.iter().filter(|r| finished.contains(r)).count();
+    assert!(again < 40, "{again}");
 
     // A crash leaves the image ahead of its map; that must resume too.
     fs::write(map_path(&dir.out()), interrupted_map).unwrap();
     assert_eq!(dir.run(&src).unwrap().sha256, hex(&expected));
+}
+
+#[test]
+fn a_different_drive_with_the_same_beginning_is_refused() {
+    let dir = Dir::new();
+    let drive = |fill: u8| {
+        let mut data = vec![0; 8 << 20];
+        data[1 << 20..].fill(fill);
+        data
+    };
+    let job = Job::new();
+    let mut first = Faulty::new(drive(b'A'));
+    first.cancel = Some((job.clone(), 1500));
+    assert!(image(&first, &dir.out(), &options(), &job).is_err());
+    let before = fs::read(dir.out()).unwrap();
+    let err = dir.run(&MemorySource(drive(b'B'))).unwrap_err();
+    assert!(err.to_string().contains("another device"), "{err}");
+    assert_eq!(fs::read(dir.out()).unwrap(), before);
+    assert_eq!(
+        dir.run(&MemorySource(drive(b'A'))).unwrap().sha256,
+        hex(&drive(b'A'))
+    );
+}
+
+/// Works until `left` reads were made, then fails with `code`.
+struct Unplugged {
+    data: Vec<u8>,
+    left: Mutex<u32>,
+    reads: Mutex<u32>,
+    error: fn() -> std::io::Error,
+}
+
+impl Source for Unplugged {
+    fn len(&self) -> u64 {
+        self.data.len() as u64
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        *self.reads.lock().unwrap() += 1;
+        let mut left = self.left.lock().unwrap();
+        if *left == 0 {
+            return Err((self.error)().into());
+        }
+        *left -= 1;
+        slice_at(&self.data, offset, buf)
+    }
+}
+
+#[test]
+fn an_unplugged_drive_is_not_called_damaged() {
+    // Whether or not the system says plainly that the drive is gone.
+    #[cfg(windows)]
+    const GONE: i32 = 1167;
+    #[cfg(not(windows))]
+    const GONE: i32 = 19;
+    let errors: [fn() -> std::io::Error; 2] = [
+        || std::io::Error::from_raw_os_error(GONE),
+        || std::io::Error::other("general failure"),
+    ];
+    for error in errors {
+        let dir = Dir::new();
+        let src = Unplugged {
+            data: pattern(16 << 20, 11),
+            left: Mutex::new(100),
+            reads: Mutex::new(0),
+            error,
+        };
+        assert!(dir.run(&src).is_err());
+        assert!(*src.reads.lock().unwrap() < 200);
+        *src.left.lock().unwrap() = u32::MAX;
+        let report = dir.run(&src).unwrap();
+        assert!(report.resumed && report.unreadable.is_empty());
+        assert_eq!(report.sha256, hex(&src.data));
+    }
+}
+
+#[test]
+fn a_change_after_writing_is_noticed() {
+    let dir = Dir::new();
+    let out = dir.out();
+    let job = Job::new();
+    let result = acquisition_engine::image(
+        &MemorySource(pattern(LEN, 12)),
+        &out,
+        &options(),
+        &job,
+        &mut |phase| {
+            assert_eq!(phase, Phase::Verify);
+            let mut bytes = fs::read(&out).unwrap();
+            bytes[700_000] ^= 1;
+            fs::write(&out, bytes).unwrap();
+            job.child()
+        },
+    );
+    assert!(matches!(result, Err(Error::VerifyFailed(_))));
 }
 
 #[test]
@@ -251,7 +353,7 @@ fn a_damaged_or_foreign_map_is_refused() {
     dir.run(&src).unwrap();
     let good = fs::read_to_string(map_path(&dir.out())).unwrap();
     for bad in [
-        good.replace("\"version\":1", "\"version\":9"),
+        good.replace("\"version\":2", "\"version\":9"),
         good.replace("openrescue-image-map", "something-else"),
         good.replace("\"len\":8192,\"status\"", "\"len\":100,\"status\""),
         good.replace("\"start\":0", &format!("\"start\":{}", u64::MAX)),
@@ -301,7 +403,7 @@ fn errors_other_than_io_stop_the_run() {
     }
     let dir = Dir::new();
     assert!(matches!(dir.run(&Short), Err(Error::OutOfBounds { .. })));
-    assert!(map_path(&dir.out()).exists());
+    assert!(!dir.out().exists());
 }
 
 #[test]

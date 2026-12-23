@@ -45,6 +45,34 @@ pub fn list_volumes() -> Result<Vec<Volume>> {
     }
 }
 
+/// Bytes the current user can still write to the volume holding `path`, which
+/// must be an existing folder. `None` when it cannot be determined.
+pub fn free_space(path: &std::path::Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        win::free_space(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Number of the physical disk that holds the volume at `root`. `None` when it
+/// spans several disks or cannot be asked. Needs no administrator rights.
+pub fn disk_number(root: &str) -> Option<u32> {
+    #[cfg(windows)]
+    {
+        win::disk_number(drive_letter(root).ok()?)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        None
+    }
+}
+
 #[cfg(not(windows))]
 fn unsupported() -> crate::Error {
     rescue_core::Error::Unsupported("volume and disk access is implemented for Windows only".into())
@@ -161,5 +189,14 @@ mod tests {
         for bad in ["", "E", "EE:", r"\\.\E:", r"E:\dir", "1:", "é:"] {
             assert!(drive_letter(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn this_computers_own_drive_answers_without_rights() {
+        let root = format!("{}\\", std::env::var("SystemDrive").unwrap());
+        assert!(free_space(root.as_ref()).unwrap() > 0);
+        assert!(disk_number(&root).is_some());
+        assert_eq!(disk_number("nonsense"), None);
     }
 }

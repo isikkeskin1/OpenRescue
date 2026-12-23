@@ -14,15 +14,15 @@ A memory card received from someone else is a realistic delivery route.
 
 | Threat | Mitigation |
 |---|---|
-| Writing to the source destroys recoverable data | `Source` has no write method; files are opened read-only; export refuses the source volume |
+| Writing to the source destroys recoverable data | `Source` has no write method; files are opened read-only; export refuses the source volume, also through shared-folder names of this computer. Another alias of this computer on the network is not recognised |
 | Malformed structures crash or hang a parser | Checked arithmetic, bounded loops, cycle detection, allocation limits; corruption property tests |
 | Path traversal through recovered names (`..\..\Startup\x.exe`) | One sanitiser in the export path; names are reduced to safe components |
 | Script injection through file names in the UI | Text nodes only, never HTML; strict content security policy |
 | Backup password leakage | Held in memory for the operation, zeroised, never logged or persisted |
-| Extracted data left behind | Temporary databases are created in private temp directories and removed on close |
+| Extracted data left behind | Temporary databases are created in private temp directories and removed on close and on exit. After a crash they stay until the next start that is at least an hour later |
 | Web content reaching the system | No remote content, no shell or filesystem plugin, narrow command set |
-| Tampered release | Checksums published per release; code signing is an open requirement |
-| Vulnerable dependency | Lockfile, `cargo audit` and `cargo deny` in CI |
+| Tampered release | Open: there is no signing certificate and nothing has been published. `scripts/checksums.py` writes the checksums for a release |
+| Vulnerable dependency | Lockfile; `cargo deny` and `npm audit` are set up in CI, which has not run yet |
 
 ## Misuse
 

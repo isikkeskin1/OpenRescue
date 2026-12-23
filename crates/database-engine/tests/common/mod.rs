@@ -64,7 +64,10 @@ pub fn run(db: Vec<u8>, wal: Option<Vec<u8>>) -> Recovery {
     let wal = wal.map(MemorySource);
     recover(
         &MemorySource(db),
-        wal.as_ref().map(|w| w as _),
+        Sidecars {
+            wal: wal.as_ref().map(|w| w as _),
+            journal: None,
+        },
         &RecoverOptions::default(),
         &Job::new(),
     )

@@ -2,6 +2,7 @@
 
 use crate::WalStatus;
 use crate::format::be32;
+use crate::journal::Journal;
 use rescue_core::{Job, Result, Source};
 use std::collections::HashMap;
 
@@ -15,7 +16,10 @@ pub struct Image {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Current,
+    /// The main file with any unfinished transaction undone.
     File,
+    /// The main file's bytes as they are.
+    Raw,
     /// The state at the end of the transaction that wrote this frame.
     Frame(usize),
 }
@@ -175,6 +179,8 @@ impl<'a> Wal<'a> {
 pub struct Pager<'a> {
     pub db: &'a dyn Source,
     pub wal: Option<Wal<'a>>,
+    /// A journal that has to be rolled back.
+    pub journal: Option<Journal<'a>>,
     pub page_size: usize,
 }
 
@@ -192,6 +198,17 @@ impl Pager<'_> {
         match frame {
             Some(f) => self.frame(f),
             None => {
+                if view != View::Raw
+                    && let Some(j) = &self.journal
+                {
+                    if let Some(&at) = j.originals.get(&page) {
+                        return self.image(j.src, at);
+                    }
+                    // Undoing the transaction also cuts off what it appended.
+                    if page > j.pages {
+                        return None;
+                    }
+                }
                 let at = u64::from(page.checked_sub(1)?).checked_mul(self.page_size as u64)?;
                 self.image(self.db, at)
             }

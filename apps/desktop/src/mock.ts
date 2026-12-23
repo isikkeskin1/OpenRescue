@@ -10,7 +10,7 @@ export const items: Item[] = Array.from({ length: 5000 }, (_, i) => ({
   method: "exFAT directory entry", notes: ["The file is assumed to be stored in one piece."], exportable: true,
 }));
 const done = (extra: Partial<JobStatus> = {}): JobStatus => ({
-  state: "done", stage: "Scanning", done: 0, total: 1, bytes: true, error: null, session: null, warnings: [], export: null, ...extra,
+  state: "done", stage: "Scanning", done: 0, total: 1, bytes: true, error: null, session: null, problems: [], warnings: [], export: null, ...extra,
 });
 const jobs = new Map<number, { polls: number; end: JobStatus }>();
 let next = 1;
@@ -29,7 +29,7 @@ export const mockApi: Api = {
   volumes: async () => [
     { root: "C:\\", label: "Windows", filesystem: "NTFS", kind: "fixed", total: 1e12, free: 2e11 },
     { root: "E:\\", label: "CAMERA", filesystem: "exFAT", kind: "removable", total: 64e9, free: 20e9 },
-    { root: "F:\\", label: "", filesystem: "", kind: "removable", total: 0, free: 0 }],
+    { root: "F:\\", label: "", filesystem: "", kind: "removable", total: null, free: null }],
   inspect: async (t) => {
     if (t.kind === "volume" && t.root === "C:\\") throw { code: "permission", message: "Windows did not allow direct access to this drive." };
     return { size: 64e9, scheme: "mbr", warnings: [], partitions: [{ index: 1, start: 0, len: 63e9, kind: "exFAT", name: "CAMERA", fs: "exFAT" }] };
@@ -54,7 +54,8 @@ export const mockApi: Api = {
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><defs><linearGradient id="g" x2="0" y2="1"><stop stop-color="hsl(${hue} 60% 62%)"/><stop offset="1" stop-color="hsl(${(hue + 50) % 360} 65% 78%)"/></linearGradient></defs><rect width="400" height="300" fill="url(#g)"/><circle cx="${80 + (n * 31) % 240}" cy="90" r="32" fill="#fff" opacity=".85"/><path d="M0 300V210L${90 + n % 60} 130 190 220 ${270 + n % 50} 150 400 240V300Z" fill="hsl(${hue} 40% 26%)"/></svg>`;
     return { kind: "image", mime: "image/svg+xml", data: btoa(svg) };
   },
-  exportItems: (_s, ids, dest) => job(done({ export: { saved: ids.length, dest, failed: [] } })),
+  checkSaving: async () => null,
+  exportItems: (_s, ids, dest) => job(done({ export: { saved: ids.length, dest, failed: [], problems: [] } })),
   closeSession: async () => {},
   backups: async () => [{ path: "b", device_name: "Test iPhone", product_type: "iPhone14,5", os_version: "18.1", last_backup: 1_764_000_000, encrypted: true, complete: true, problems: [] }],
   openBackup: (_p, password) => job(password === "test" ? done({ session: 2 }) : done({ state: "failed", error: { code: "wrong_password", message: "Wrong password." } })),
@@ -64,6 +65,6 @@ export const mockApi: Api = {
     { id: "b", model: "Galaxy S24", state: "unauthorized", hint: "Unlock the phone and accept the USB debugging prompt.", ready: false }] }),
   adbStart: async () => {}, adbDetails: async () => ({ rows: [["Battery", "81%"]] }),
   adbList: async (_d, path) => [{ name: "DCIM", path: `${path}/DCIM`, dir: true, size: 0, modified: 1_760_000_000 }, { name: "notes.pdf", path: `${path}/notes.pdf`, dir: false, size: 91_000, modified: 1_760_000_000 }],
-  adbPull: () => job(done({ export: { saved: 1, dest: "", failed: [] } })), adbPush: () => job(done({ export: { saved: 1, dest: "", failed: [] } })),
+  adbPull: () => job(done({ export: { saved: 1, dest: "", failed: [], problems: [] } })), adbPush: () => job(done({ export: { saved: 1, dest: "", failed: [], problems: [] } })),
   pickFile: async () => "C:\\card.img", pickFiles: async () => ["C:\\a.txt"], pickFolder: async () => "D:\\Recovered", pickSave: async () => "D:\\recovery.img",
 };

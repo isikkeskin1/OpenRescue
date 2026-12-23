@@ -51,11 +51,15 @@ fn measure(gap: usize) {
         assert_eq!(p.state, State::Carved);
         assert_eq!(p.original_path, None);
         assert!(p.notes[0].contains("cannot be recovered"));
-        let expected = if *kind == Kind::Mp3 {
-            Integrity::Unchecked
-        } else {
-            Integrity::Valid
+        // Only formats whose checksums were compared count as valid.
+        let expected = match kind {
+            Kind::Png | Kind::Zip | Kind::Docx | Kind::Xlsx | Kind::Pptx => Integrity::Valid,
+            _ => Integrity::Unchecked,
         };
+        assert_eq!(
+            p.confidence >= Confidence::High,
+            expected == Integrity::Valid
+        );
         assert_eq!(p.integrity, expected, "{kind:?}");
         assert_eq!(p.confidence == Confidence::Verified, *kind == Kind::Png);
     }
@@ -226,6 +230,63 @@ fn damaged_content_is_reported_as_damaged() {
     let mut z = zip(&[("a", vec![7; 100])]);
     z[60] ^= 1;
     assert_eq!(scan(&z)[0].provenance.integrity, Integrity::Corrupt);
+}
+
+#[test]
+fn files_written_over_an_old_database_are_found() {
+    let (_, db) = every_kind(1)
+        .into_iter()
+        .find(|(k, _)| *k == Kind::Sqlite)
+        .unwrap();
+    let page = usize::from(u16::from_be_bytes([db[16], db[17]]));
+    let mut data = db;
+    let at = page.next_multiple_of(512);
+    data.resize(at, 0);
+    // The header still promises all of its pages.
+    let picture = jpeg_with(3, 700, &[]);
+    data.extend(&picture);
+    data.resize(data.len() + (1 << 20), 0);
+    let found = scan(&data);
+    assert!(
+        found
+            .iter()
+            .any(|a| offset(a) == at && a.size as usize == picture.len())
+    );
+}
+
+#[test]
+fn overlapping_archive_entries_do_not_multiply_the_work() {
+    let one = zip(&[("a", vec![7; 1 << 20])]);
+    let index = one.len() - 22 - 47;
+    let entry = one[index..index + 47].to_vec();
+    assert_eq!(entry[..4], *b"PK\x01\x02");
+    let n = 60_000u32;
+    let mut data = one[..index].to_vec();
+    (0..n).for_each(|_| data.extend(&entry));
+    let mut end = one[one.len() - 22..].to_vec();
+    end[8..10].copy_from_slice(&(n as u16).to_le_bytes());
+    end[10..12].copy_from_slice(&(n as u16).to_le_bytes());
+    end[12..16].copy_from_slice(&(n * 47).to_le_bytes());
+    data.extend(end);
+    let src = Metered(data, Default::default());
+    let report = carve(&src, "t", "m", &Default::default(), &Job::new()).unwrap();
+    assert_eq!(report.artifacts[0].provenance.integrity, Integrity::Corrupt);
+    let read = src.1.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(read < 20 * src.0.len(), "{read} bytes read");
+}
+
+struct Metered(Vec<u8>, std::sync::atomic::AtomicUsize);
+
+impl Source for Metered {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let n = buf.len().min(self.0.len() - offset as usize);
+        buf[..n].copy_from_slice(&self.0[offset as usize..][..n]);
+        self.1.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        Ok(n)
+    }
 }
 
 #[test]

@@ -58,10 +58,12 @@ pub fn list_partitions(src: &dyn Source) -> Result<PartitionTable> {
             types.iter().any(|t| *t != 0) && !types.contains(&0xEE)
         });
         if !ordinary && read_gpt(src, &mut table) {
+            prune(&mut table, src.len());
             return Ok(table);
         }
         if let Some(b) = mbr.filter(|_| ordinary) {
             read_mbr(src, &b, &mut table);
+            prune(&mut table, src.len());
             if !table.partitions.is_empty() {
                 table.scheme = Scheme::Mbr;
                 return Ok(table);
@@ -79,6 +81,38 @@ pub fn list_partitions(src: &dyn Source) -> Result<PartitionTable> {
         });
     }
     Ok(table)
+}
+
+/// Partitions do not overlap in a sound table. Overlapping ones are kept in
+/// case only one of them is wrong, but a hostile table could list the whole
+/// disk thousands of times, and callers scan every partition.
+fn prune(table: &mut PartitionTable, disk: u64) {
+    const MAX_COVER: u64 = 4;
+    const MAX_WARNINGS: usize = 20;
+    let mut seen = HashSet::new();
+    let mut room = disk.saturating_mul(MAX_COVER);
+    let before = table.partitions.len();
+    table.partitions.retain(|p| {
+        let keep = p.len <= room && seen.insert((p.start, p.len));
+        if keep {
+            room -= p.len;
+        }
+        keep
+    });
+    let dropped = before - table.partitions.len();
+    let more = table.warnings.len().saturating_sub(MAX_WARNINGS);
+    if more > 0 {
+        table.warnings.truncate(MAX_WARNINGS);
+        table
+            .warnings
+            .push(format!("{more} more problems of this kind were found."));
+    }
+    if dropped > 0 {
+        table.warnings.push(format!(
+            "{dropped} partitions were left out because they repeat or overlap others; the table \
+             is damaged."
+        ));
+    }
 }
 
 fn is_mbr(b: &[u8]) -> bool {

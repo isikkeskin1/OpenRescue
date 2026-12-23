@@ -9,10 +9,10 @@ import type { PageHost } from "../main";
 export function databasePage(host: PageHost): HTMLElement {
   const page = h("div", { class: "page" });
   function start(): void {
-    host.setSession(null);
+    host.free();
     fill(page, header(t("Databases"), t("Read damaged SQLite files and look for deleted rows. The file is not changed.")),
       empty(Database, t("Recover rows from a SQLite database"),
-        t("Many apps keep messages, notes and history in SQLite files. Deleted rows can remain until the database is compacted. A matching -wal file is read too."),
+        t("Many apps keep messages, notes and history in SQLite files. Deleted rows can remain until the database is compacted. Matching -wal and -journal files are read too."),
         button(t("Open database"), () => void pick(), "primary")));
   }
   async function pick(): Promise<void> {
@@ -30,7 +30,7 @@ export function databasePage(host: PageHost): HTMLElement {
       fill(area, notice(s.state === "cancelled" ? "info" : "error", s.state === "cancelled" ? t("Reading was cancelled") : t("This database could not be read"), s.error?.message));
       return;
     }
-    host.setSession(s.session);
+    host.keep(s.session);
     fill(page, subhead(name, "", start), limits(t("About this database"), s.warnings), resultsView(s.session, { exportTitle: t("Save as a table") }));
   }
   start();

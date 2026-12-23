@@ -15,8 +15,21 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
-/// Limit for a decompressed note, against decompression bombs.
-const MAX_NOTE: u64 = 32 << 20;
+// Limits on what is kept in memory. A small database can otherwise ask for
+// gigabytes, by repeating one long value in many rows or by compression.
+
+/// All text of one parser together.
+const MAX_TOTAL: usize = 256 << 20;
+/// Text of all notes together.
+const MAX_NOTES: usize = 64 << 20;
+/// One decompressed note.
+const MAX_NOTE: u64 = 16 << 20;
+/// The text of a message or the note of a contact.
+const LONG: usize = 16 << 20;
+/// Names, titles and paths.
+const NAME: usize = 4096;
+/// Addresses, identifiers and labels.
+const SHORT: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Parsed<T> {
@@ -64,6 +77,8 @@ pub struct Message {
     pub from_me: bool,
     pub service: Option<String>,
     /// U+FFFC marks the place of an attachment.
+    /// `None` with a source other than `None` if it was unreadable or left out
+    /// for its size, which `Messages::warnings` mentions.
     pub text: Option<String>,
     pub text_source: TextSource,
     pub subject: Option<String>,
@@ -124,13 +139,75 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Hands out text while there is room for it. Text that does not fit is left
+/// out whole, because a shortened address or name would be a wrong one.
+struct Texts {
+    room: usize,
+    left_out: u64,
+}
+
+impl Texts {
+    fn new(room: usize) -> Self {
+        Self { room, left_out: 0 }
+    }
+
+    /// Books `len` bytes, or counts the text as left out.
+    fn fits(&mut self, len: usize, max: usize) -> bool {
+        let fits = len <= max && len <= self.room;
+        if fits {
+            self.room -= len;
+        } else {
+            self.left_out += 1;
+        }
+        fits
+    }
+
+    fn read(&mut self, r: &Row, i: usize, max: usize) -> Option<String> {
+        // Measured before it is copied. Repairing invalid UTF-8 can lengthen
+        // it, so what counts is the length afterwards.
+        if blob(r, i).is_some_and(|b| b.len() > max.min(self.room)) {
+            self.left_out += 1;
+            return None;
+        }
+        let s = text(r, i)?;
+        self.fits(s.len(), max).then_some(s)
+    }
+
+    /// A copy is new memory and is booked like the original.
+    fn copy(&mut self, s: &str) -> Option<String> {
+        self.fits(s.len(), usize::MAX).then(|| s.to_string())
+    }
+
+    fn copy_attachment(&mut self, a: &Attachment) -> Attachment {
+        let mut copy = |s: &Option<String>| s.as_deref().and_then(|s| self.copy(s));
+        Attachment {
+            rowid: a.rowid,
+            filename: copy(&a.filename),
+            transfer_name: copy(&a.transfer_name),
+            mime_type: copy(&a.mime_type),
+            total_bytes: a.total_bytes,
+            backup_id: copy(&a.backup_id),
+        }
+    }
+
+    fn report(&self, warnings: &mut Vec<String>) {
+        if self.left_out > 0 {
+            warnings.push(format!(
+                "{} texts were left out because they are too long, or too much text in total.",
+                self.left_out
+            ));
+        }
+    }
+}
+
 /// Reads a copy of `sms.db`.
 pub fn parse_messages(copy: &Path, job: &Job) -> Result<Messages> {
     let mut db = Reader::open(copy, "message", job)?;
+    let mut t = Texts::new(MAX_TOTAL);
 
     let mut handles = HashMap::new();
     db.each("handle", &["id"], "addresses", |r| {
-        if let (Some(id), Some(address)) = (int(r, 0), text(r, 1)) {
+        if let (Some(id), Some(address)) = (int(r, 0), t.read(r, 1, SHORT)) {
             handles.insert(id, address);
         }
     })?;
@@ -140,10 +217,10 @@ pub fn parse_messages(copy: &Path, job: &Job) -> Result<Messages> {
     db.each("chat", &cols, "chats", |r| {
         chats.push(Chat {
             rowid: int(r, 0).unwrap_or_default(),
-            guid: text(r, 1),
-            identifier: text(r, 2),
-            display_name: text(r, 3).filter(|s| !s.is_empty()),
-            service: text(r, 4),
+            guid: t.read(r, 1, SHORT),
+            identifier: t.read(r, 2, SHORT),
+            display_name: t.read(r, 3, NAME).filter(|s| !s.is_empty()),
+            service: t.read(r, 4, SHORT),
             participants: Vec::new(),
         });
     })?;
@@ -157,7 +234,7 @@ pub fn parse_messages(copy: &Path, job: &Job) -> Result<Messages> {
         let chat = int(r, 1).and_then(|c| position.get(&c));
         let handle = int(r, 2).and_then(|h| handles.get(&h));
         if let (Some(&i), Some(h)) = (chat, handle) {
-            chats[i].participants.push(h.clone());
+            chats[i].participants.extend(t.copy(h));
         }
     })?;
 
@@ -181,13 +258,13 @@ pub fn parse_messages(copy: &Path, job: &Job) -> Result<Messages> {
     let cols = ["filename", "transfer_name", "mime_type", "total_bytes"];
     db.each("attachment", &cols, "attachments", |r| {
         let rowid = int(r, 0).unwrap_or_default();
-        let filename = text(r, 1);
+        let filename = t.read(r, 1, NAME);
         let a = Attachment {
             rowid,
             backup_id: filename.as_deref().and_then(attachment_id),
             filename,
-            transfer_name: text(r, 2),
-            mime_type: text(r, 3),
+            transfer_name: t.read(r, 2, NAME),
+            mime_type: t.read(r, 3, SHORT),
             total_bytes: int(r, 4),
         };
         files.insert(rowid, a);
@@ -220,10 +297,14 @@ pub fn parse_messages(copy: &Path, job: &Job) -> Result<Messages> {
     ];
     db.each("message", &cols, "messages", |r| {
         let rowid = int(r, 0).unwrap_or_default();
-        let (body, text_source) = match (text(r, 2).filter(|t| !t.is_empty()), blob(r, 3)) {
-            (Some(t), _) => (Some(t), TextSource::Column),
-            (None, Some(b)) if !b.is_empty() => match attributed_text(b) {
-                Some(t) => (Some(t), TextSource::AttributedBody),
+        let in_column = blob(r, 2).map_or(int(r, 2).is_some(), |b| !b.is_empty());
+        let (body, text_source) = match blob(r, 3) {
+            _ if in_column => (t.read(r, 2, LONG), TextSource::Column),
+            Some(b) if !b.is_empty() => match attributed_text(b) {
+                Some(s) => (
+                    t.fits(s.len(), LONG).then_some(s),
+                    TextSource::AttributedBody,
+                ),
                 None => {
                     unreadable += 1;
                     (None, TextSource::Unreadable)
@@ -233,14 +314,16 @@ pub fn parse_messages(copy: &Path, job: &Job) -> Result<Messages> {
         };
         messages.push(Message {
             rowid,
-            guid: text(r, 1),
+            guid: t.read(r, 1, SHORT),
             chat: chat_of.get(&rowid).copied(),
-            handle: int(r, 4).and_then(|h| handles.get(&h)).cloned(),
+            handle: int(r, 4)
+                .and_then(|h| handles.get(&h))
+                .and_then(|h| t.copy(h)),
             from_me: int(r, 5) == Some(1),
-            service: text(r, 6),
+            service: t.read(r, 6, SHORT),
             text: body,
             text_source,
-            subject: text(r, 7),
+            subject: t.read(r, 7, NAME),
             date: real(r, 8).and_then(apple_time),
             date_raw: int(r, 8),
             date_read_raw: int(r, 9),
@@ -248,17 +331,19 @@ pub fn parse_messages(copy: &Path, job: &Job) -> Result<Messages> {
             date_retracted_raw: int(r, 11),
             item_type: int(r, 12),
             associated_type: int(r, 13),
-            associated_guid: text(r, 14),
+            associated_guid: t.read(r, 14, SHORT),
             recently_deleted: deleted.contains(&rowid),
             attachments: attached
                 .get(&rowid)
                 .into_iter()
                 .flatten()
-                .filter_map(|a| files.get(a).cloned())
+                .filter_map(|a| files.get(a))
+                .map(|a| t.copy_attachment(a))
                 .collect(),
         });
     })?;
     let mut warnings = db.warnings;
+    t.report(&mut warnings);
     if unreadable > 0 {
         warnings.push(format!(
             "The text of {unreadable} messages is stored in a form that could not be read."
@@ -356,19 +441,21 @@ pub struct ContactValue {
 /// Reads a copy of `AddressBook.sqlitedb`.
 pub fn parse_contacts(copy: &Path, job: &Job) -> Result<Parsed<Contact>> {
     let mut db = Reader::open(copy, "ABPerson", job)?;
+    let mut t = Texts::new(MAX_TOTAL);
     let mut labels = HashMap::new();
     db.each("ABMultiValueLabel", &["value"], "labels", |r| {
-        labels.insert(int(r, 0), text(r, 1));
+        labels.insert(int(r, 0), t.read(r, 1, SHORT));
     })?;
     let mut keys = HashMap::new();
     db.each("ABMultiValueEntryKey", &["value"], "address parts", |r| {
-        keys.insert(int(r, 0), text(r, 1));
+        keys.insert(int(r, 0), t.read(r, 1, SHORT));
     })?;
     let mut parts: HashMap<Option<i64>, Vec<(String, String)>> = HashMap::new();
     let cols = ["parent_id", "key", "value"];
     db.each("ABMultiValueEntry", &cols, "addresses", |r| {
-        if let Some(value) = text(r, 3) {
-            let key = keys.get(&int(r, 2)).cloned().flatten().unwrap_or_default();
+        if let Some(value) = t.read(r, 3, NAME) {
+            let key = keys.get(&int(r, 2)).and_then(|k| t.copy(k.as_deref()?));
+            let key = key.unwrap_or_default();
             parts.entry(int(r, 1)).or_default().push((key, value));
         }
     })?;
@@ -385,8 +472,8 @@ pub fn parse_contacts(copy: &Path, job: &Job) -> Result<Parsed<Contact>> {
                 _ => ContactValueKind::Other,
             },
             property,
-            label: labels.get(&int(r, 4)).cloned().flatten(),
-            value: text(r, 5),
+            label: labels.get(&int(r, 4)).and_then(|l| t.copy(l.as_deref()?)),
+            value: t.read(r, 5, NAME),
             parts: parts.remove(&int(r, 1)).unwrap_or_default(),
         });
     })?;
@@ -407,20 +494,21 @@ pub fn parse_contacts(copy: &Path, job: &Job) -> Result<Parsed<Contact>> {
     db.each("ABPerson", &cols, "contacts", |r| {
         items.push(Contact {
             rowid: int(r, 0).unwrap_or_default(),
-            first: text(r, 1),
-            middle: text(r, 2),
-            last: text(r, 3),
-            nickname: text(r, 4),
-            organization: text(r, 5),
-            department: text(r, 6),
-            job_title: text(r, 7),
-            note: text(r, 8),
-            birthday_raw: text(r, 9),
+            first: t.read(r, 1, NAME),
+            middle: t.read(r, 2, NAME),
+            last: t.read(r, 3, NAME),
+            nickname: t.read(r, 4, NAME),
+            organization: t.read(r, 5, NAME),
+            department: t.read(r, 6, NAME),
+            job_title: t.read(r, 7, NAME),
+            note: t.read(r, 8, LONG),
+            birthday_raw: t.read(r, 9, SHORT),
             created: real(r, 10).and_then(apple_time),
             modified: real(r, 11).and_then(apple_time),
             values: values.remove(&int(r, 0)).unwrap_or_default(),
         });
     })?;
+    t.report(&mut db.warnings);
     Ok(Parsed {
         items,
         warnings: db.warnings,
@@ -447,6 +535,7 @@ pub struct Call {
 /// Reads a copy of `CallHistory.storedata`.
 pub fn parse_calls(copy: &Path, job: &Job) -> Result<Parsed<Call>> {
     let mut db = Reader::open(copy, "ZCALLRECORD", job)?;
+    let mut t = Texts::new(MAX_TOTAL);
     let cols = [
         "ZADDRESS",
         "ZNAME",
@@ -462,18 +551,19 @@ pub fn parse_calls(copy: &Path, job: &Job) -> Result<Parsed<Call>> {
     db.each("ZCALLRECORD", &cols, "calls", |r| {
         items.push(Call {
             rowid: int(r, 0).unwrap_or_default(),
-            address: text(r, 1),
-            name: text(r, 2),
+            address: t.read(r, 1, SHORT),
+            name: t.read(r, 2, NAME),
             date: real(r, 3).and_then(apple_time),
             date_raw: real(r, 3),
             duration_seconds: real(r, 4),
             outgoing: int(r, 5).map(|n| n != 0),
             answered: int(r, 6).map(|n| n != 0),
             call_type: int(r, 7),
-            service: text(r, 8),
-            country_code: text(r, 9),
+            service: t.read(r, 8, SHORT),
+            country_code: t.read(r, 9, SHORT),
         });
     })?;
+    t.report(&mut db.warnings);
     Ok(Parsed {
         items,
         warnings: db.warnings,
@@ -534,10 +624,14 @@ pub fn parse_notes(copy: &Path, job: &Job) -> Result<Parsed<Note>> {
         one("ZISPASSWORDPROTECTED"),
         one("ZMARKEDFORDELETION"),
     );
+    let mut t = Texts::new(MAX_TOTAL);
+    let mut note_texts = Texts::new(MAX_NOTES);
+    // `None` is unreadable, `Some(None)` readable but left out.
     let mut bodies = HashMap::new();
     db.each("ZICNOTEDATA", &["ZDATA"], "note texts", |r| {
         if let (Some(id), Some(data)) = (int(r, 0), blob(r, 1)) {
-            bodies.insert(id, note_text(data));
+            let body = note_text(data).map(|s| note_texts.fits(s.len(), LONG).then_some(s));
+            bodies.insert(id, body);
         }
     })?;
     let mut unreadable = 0;
@@ -548,15 +642,17 @@ pub fn parse_notes(copy: &Path, job: &Job) -> Result<Parsed<Note>> {
         unreadable += u64::from(body.is_none() && !locked);
         items.push(Note {
             rowid: int(r, 0).unwrap_or_default(),
-            title: text(r, 1),
-            snippet: text(r, 2),
-            text: body.filter(|_| !locked),
+            title: t.read(r, 1, NAME),
+            snippet: t.read(r, 2, NAME),
+            text: body.flatten().filter(|_| !locked),
             created: real(r, 4).and_then(apple_time),
             modified: real(r, 5).and_then(apple_time),
             locked,
             marked_for_deletion: int(r, 7) == Some(1),
         });
     })?;
+    t.left_out += note_texts.left_out;
+    t.report(&mut db.warnings);
     if unreadable > 0 {
         db.warnings
             .push(format!("The text of {unreadable} notes could not be read."));

@@ -24,6 +24,23 @@ pub enum Error {
 }
 
 impl Error {
+    /// A read failed here, but the device is still there, so reading elsewhere
+    /// can succeed. False when it was unplugged or has no medium.
+    pub fn is_bad_read(&self) -> bool {
+        let Self::Io(e) = self else {
+            return false;
+        };
+        // Not ready, device does not exist, no such device, medium changed, no
+        // medium, not connected.
+        #[cfg(windows)]
+        const GONE: [i32; 6] = [21, 55, 433, 1110, 1112, 1167];
+        // ENXIO, ENODEV, ENOMEDIUM on Linux.
+        #[cfg(not(windows))]
+        const GONE: [i32; 3] = [6, 19, 123];
+        e.kind() != std::io::ErrorKind::NotConnected
+            && e.raw_os_error().is_none_or(|c| !GONE.contains(&c))
+    }
+
     pub fn invalid(format: &'static str, reason: impl Into<String>) -> Self {
         Self::Invalid {
             format,

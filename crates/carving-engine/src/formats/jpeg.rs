@@ -1,7 +1,6 @@
 use super::Found;
 use crate::Kind;
 use crate::reader::Reader;
-use rescue_core::Confidence;
 
 #[derive(Default)]
 struct Seen {
@@ -17,7 +16,7 @@ pub(super) fn parse(r: &mut Reader, start: u64) -> Option<Found> {
     let mut pos = start + 2;
     if walk(r, start, &mut pos, &mut seen) {
         return Some(
-            Found::whole(Kind::Jpeg, pos - start, Confidence::High)
+            Found::whole(Kind::Jpeg, pos - start)
                 .note("Markers and segments were checked; the picture data was not decoded."),
         );
     }

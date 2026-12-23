@@ -11,6 +11,7 @@
 mod engine;
 mod export;
 mod format;
+mod journal;
 mod model;
 mod pager;
 mod scan;

@@ -8,7 +8,8 @@ use app_service::{
 use device_manager::adb::{AdbClient, DeviceId};
 use rescue_core::{Plan, Situation};
 use std::path::PathBuf;
-use tauri::State;
+use std::time::Duration;
+use tauri::{Manager, State};
 
 #[derive(Default)]
 struct App {
@@ -100,10 +101,7 @@ fn cancel(app: S, id: u64) {
 
 #[tauri::command(async)]
 fn query(app: S<'_>, session: u64, query: Query) -> Result<ResultPage> {
-    Ok(app_service::query::run(
-        app.sessions.get(session)?.items(),
-        &query,
-    ))
+    app.sessions.query(session, &query)
 }
 
 #[tauri::command(async)]
@@ -119,6 +117,21 @@ fn preview(app: S<'_>, session: u64, id: String) -> Result<Preview> {
     let s = app.sessions.get(session)?;
     let pick = parse_picks(&[id], s.items().len())?;
     s.preview(pick[0])
+}
+
+/// Asked before saving: an error refuses the folder, text warns about it.
+#[tauri::command(async)]
+fn check_saving(
+    app: S<'_>,
+    session: Option<u64>,
+    target: Option<storage::Target>,
+    dest: PathBuf,
+) -> Result<Option<String>> {
+    let mut sources = target.as_ref().map_or(vec![], storage::source_volumes);
+    if let Some(id) = session {
+        sources.extend_from_slice(app.sessions.get(id)?.volumes());
+    }
+    storage::check_saving(&sources, &dest)
 }
 
 #[tauri::command]
@@ -207,6 +220,7 @@ fn adb_push(app: S, device: DeviceId, files: Vec<PathBuf>, remote_dir: String) -
 }
 
 fn main() {
+    backup::remove_stale_copies();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(App::default())
@@ -223,6 +237,7 @@ fn main() {
             query,
             match_ids,
             preview,
+            check_saving,
             export_items,
             close_session,
             backups,
@@ -237,8 +252,17 @@ fn main() {
             adb_pull,
             adb_push
         ])
-        .run(tauri::generate_context!())
-        .expect("the application window could not be created");
+        .build(tauri::generate_context!())
+        .expect("the application window could not be created")
+        .run(|app, event| {
+            // The process ends without dropping anything, so decrypted copies
+            // of a backup's index have to be let go of here.
+            if let tauri::RunEvent::Exit = event {
+                let app = app.state::<App>();
+                app.jobs.shut_down(Duration::from_secs(5));
+                app.sessions.clear();
+            }
+        });
 }
 
 #[cfg(test)]

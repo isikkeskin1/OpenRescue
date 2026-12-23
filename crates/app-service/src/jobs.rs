@@ -6,6 +6,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Failed {
@@ -17,6 +18,8 @@ pub struct ExportSummary {
     pub saved: u64,
     pub dest: String,
     pub failed: Vec<Failed>,
+    /// Saved, but the content is damaged, incomplete or doubtful.
+    pub problems: Vec<Failed>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +39,8 @@ pub struct JobStatus {
     pub bytes: bool,
     pub error: Option<Fault>,
     pub session: Option<u64>,
+    /// Things that did not work. Unlike warnings, never tucked away.
+    pub problems: Vec<String>,
     pub warnings: Vec<String>,
     pub export: Option<ExportSummary>,
 }
@@ -44,6 +49,7 @@ pub struct JobStatus {
 #[derive(Default)]
 pub struct Outcome {
     pub session: Option<Arc<dyn Session>>,
+    pub problems: Vec<String>,
     pub warnings: Vec<String>,
     pub export: Option<ExportSummary>,
 }
@@ -143,6 +149,7 @@ impl Jobs {
                         State::Done
                     };
                     end.session = out.session.map(|s| sessions.add(s));
+                    end.problems = out.problems;
                     end.warnings = out.warnings;
                     end.export = out.export;
                 }
@@ -175,6 +182,25 @@ impl Jobs {
         Ok(inner.1.remove(&id).and_then(|e| e.end).expect("checked"))
     }
 
+    /// Cancels everything and waits for it to end, so that nothing is left
+    /// half done or behind when the program closes. Gives up after `limit`.
+    pub fn shut_down(&self, limit: Duration) {
+        let start = Instant::now();
+        loop {
+            let inner = lock(&self.0);
+            let mut busy = false;
+            for e in inner.1.values().filter(|e| e.end.is_none()) {
+                e.ctx.cancel();
+                busy = true;
+            }
+            drop(inner);
+            if !busy || start.elapsed() > limit {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     pub fn cancel(&self, id: u64) {
         if let Some(e) = lock(&self.0).1.get(&id) {
             e.ctx.cancel();
@@ -193,6 +219,7 @@ fn snapshot(ctx: &Ctx) -> JobStatus {
         bytes: s.bytes,
         error: None,
         session: None,
+        problems: vec![],
         warnings: vec![],
         export: None,
     }
@@ -201,7 +228,6 @@ fn snapshot(ctx: &Ctx) -> JobStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn finish(jobs: &Jobs, id: u64) -> JobStatus {
         for _ in 0..500 {
@@ -227,6 +253,41 @@ mod tests {
         jobs.cancel(id);
         assert_eq!(finish(&jobs, id).state, State::Cancelled);
         assert!(jobs.status(id).is_err());
+    }
+
+    #[test]
+    fn closing_stops_the_work_and_lets_go_of_the_results() {
+        struct Empty;
+        impl Session for Empty {
+            fn items(&self) -> &[crate::Item] {
+                &[]
+            }
+            fn preview(&self, _: usize) -> Result<crate::Preview> {
+                unreachable!()
+            }
+            fn export(&self, _: &[usize], _: &std::path::Path, _: &Ctx) -> Result<ExportSummary> {
+                unreachable!()
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        let (jobs, sessions) = (Jobs::default(), Sessions::default());
+        let open: Arc<dyn Session> = Arc::new(Empty);
+        sessions.add(open.clone());
+        let held = open.clone();
+        jobs.start(&sessions, move |ctx| {
+            while !ctx.is_cancelled() {
+                std::thread::yield_now();
+            }
+            Ok(Outcome {
+                session: Some(held),
+                ..Default::default()
+            })
+        });
+        jobs.shut_down(Duration::from_secs(5));
+        sessions.clear();
+        assert_eq!(Arc::strong_count(&open), 1);
     }
 
     #[test]

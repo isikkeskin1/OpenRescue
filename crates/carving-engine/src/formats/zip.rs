@@ -92,7 +92,7 @@ fn check(r: &mut Reader, start: u64, dir: Directory) -> Found {
         _ => Kind::Zip,
     };
     let len = dir.end - start;
-    let found = Found::whole(kind, len, Confidence::High);
+    let found = Found::whole(kind, len);
     if c.damaged {
         Found {
             integrity: Integrity::Corrupt,
@@ -103,12 +103,16 @@ fn check(r: &mut Reader, start: u64, dir: Directory) -> Found {
     } else if c.compressed {
         found.note("Entry layout was checked; compressed entries were not unpacked.")
     } else {
-        found.note("The checksum of every stored entry matches.")
+        found
+            .proven(Confidence::High)
+            .note("The checksum of every stored entry matches.")
     }
 }
 
 fn entries(r: &mut Reader, start: u64, dir: &Directory, c: &mut Contents) -> Option<()> {
     let mut pos = dir.at;
+    // Entries cannot overlap, so together they are no longer than the archive.
+    let mut room = dir.at - start;
     let stop = dir.at + dir.size;
     for _ in 0..dir.entries {
         let h = r.array::<46>(pos)?;
@@ -146,6 +150,7 @@ fn entries(r: &mut Reader, start: u64, dir: &Directory, c: &mut Contents) -> Opt
         if data.checked_add(packed)? > dir.at {
             return None;
         }
+        room = room.checked_sub(packed)?;
         if method == 0 && flags & 1 == 0 {
             let mut hash = crc32fast::Hasher::new();
             r.stream(data, packed, |b| hash.update(b))?;

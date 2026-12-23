@@ -1,6 +1,6 @@
 # Progress ledger
 
-Updated 2026-12-23. Evidence levels are defined in [docs/TESTING.md](docs/TESTING.md).
+Updated 2026-12-24. Evidence levels are defined in [docs/TESTING.md](docs/TESTING.md).
 **Nothing has been tested on a physical device, a failing drive or a real backup.**
 
 | Part | State | Evidence |
@@ -12,10 +12,18 @@ Updated 2026-12-23. Evidence levels are defined in [docs/TESTING.md](docs/TESTIN
 | FAT, exFAT, NTFS recovery | Built | Synthetic, two Microsoft images for existing files |
 | iPhone and iPad backups | Built | Synthetic, cross-checked with an unrelated tool |
 | SQLite recovery | Built | Independent |
-| Desktop application | Built | Release build run on generated data: image scan, encrypted backup, database, export |
+| Desktop application | Built | Release build run on generated data: image scan, encrypted backup, database, export, and removal of decrypted copies on closing |
 | Command line | Built | Tests |
 | Windows installer | Built, unsigned | Not installed on a clean computer |
-| Independent review | Running | |
+| Independent review | First round done | 30 findings by two reviewers. All were fixed, except the remainders listed below. The fixes themselves were not reviewed independently |
+
+## Known remainders
+
+- A folder whose cluster chain is broken is reported, but its files are not
+  found by name. Search by content can still find them
+- Another network alias of this computer is not recognised as the source drive
+- An unusually large iPhone message database uses memory in proportion to its rows
+- No parser has been fuzzed beyond the mutation tests in this repository
 
 ## Not built
 
@@ -23,7 +31,7 @@ Updated 2026-12-23. Evidence levels are defined in [docs/TESTING.md](docs/TESTIN
 - WhatsApp, Photos library and Android backup parsers
 - Creating or restoring iPhone backups, and talking to iPhones directly
 - Repair guidance beyond the plans on the start page
-- Other languages, macOS and Linux applications, automatic updates, SBOM
+- Other languages, macOS and Linux applications, automatic updates
 
 ## Needed before a stable release
 

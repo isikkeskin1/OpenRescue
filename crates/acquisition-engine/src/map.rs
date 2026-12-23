@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 const FORMAT: &str = "openrescue-image-map";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// A map larger than this is not one of ours.
 const MAX_BYTES: u64 = 256 << 20;
 
@@ -35,6 +35,8 @@ pub(crate) struct Map {
     version: u32,
     pub source_len: u64,
     pub sector_size: u64,
+    /// Digests that identify the source.
+    pub samples: Vec<Option<String>>,
     /// Sorted, adjoining runs covering the whole source.
     pub runs: Vec<Run>,
 }
@@ -55,6 +57,7 @@ impl Map {
             version: VERSION,
             source_len,
             sector_size,
+            samples: Vec::new(),
             runs: runs.into_iter().collect(),
         }
     }

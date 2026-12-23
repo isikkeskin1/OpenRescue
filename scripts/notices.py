@@ -1,4 +1,4 @@
-"""Collects the licenses of everything that ships into THIRD_PARTY_NOTICES.txt."""
+"""Describes everything that ships: THIRD_PARTY_NOTICES.txt and a CycloneDX SBOM."""
 import json
 import pathlib
 import subprocess
@@ -39,9 +39,26 @@ def npm():
         yield name, p["version"], p["license"], folder
 
 
+def sbom(parts):
+    version = json.loads((ROOT / "apps/desktop/package.json").read_text())["version"]
+    # No time or serial number, so that the same inputs give the same file.
+    return {
+        "bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
+        "metadata": {"component": {"type": "application", "name": "OpenRescue", "version": version}},
+        "components": [{
+            "type": "library", "name": name, "version": v,
+            "purl": f"pkg:{kind}/{name.replace('@', '%40')}@{v}".replace("+", "%2B"),
+            "licenses": [{"expression": " ".join(license_.replace("/", " OR ").split())}],
+        } for kind, name, v, license_, _ in parts],
+    }
+
+
 def main():
     groups, names = {}, []
-    for name, version, license_, folder in sorted([*rust(), *npm()], key=lambda x: x[:2]):
+    parts = sorted([("cargo", *p) for p in rust()] + [("npm", *p) for p in npm()], key=lambda x: x[1:3])
+    text = json.dumps(sbom(parts), indent=1)
+    (ROOT / "sbom.cdx.json").write_text(text + "\n", encoding="utf8", newline="\n")
+    for _, name, version, license_, folder in parts:
         names.append(f"{name} {version}: {license_}")
         for t in texts(folder):
             groups.setdefault(t, []).append(f"{name} {version}")

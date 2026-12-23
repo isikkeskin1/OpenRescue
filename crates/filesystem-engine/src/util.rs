@@ -138,6 +138,27 @@ pub fn fit(extents: Vec<Extent>, valid: u64, size: u64, src_len: u64) -> (Vec<Ex
     (out, got)
 }
 
+/// Cuts `extents` before the hole that brings the unstored bytes above
+/// `limit`. Returns what is left and its length.
+pub fn limit_holes(mut extents: Vec<Extent>, limit: u64) -> (Vec<Extent>, u64) {
+    let (mut holes, mut got) = (0u64, 0u64);
+    let keep = extents
+        .iter()
+        .take_while(|e| {
+            if e.offset.is_none() {
+                holes = holes.saturating_add(e.len);
+            }
+            let ok = holes <= limit;
+            if ok {
+                got += e.len;
+            }
+            ok
+        })
+        .count();
+    extents.truncate(keep);
+    (extents, got)
+}
+
 /// Appends a run, joining it to the previous one when they are adjacent.
 pub fn push(list: &mut Vec<Extent>, e: Extent) {
     if let Some(last) = list.last_mut() {
