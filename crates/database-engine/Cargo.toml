@@ -11,11 +11,13 @@ publish.workspace = true
 [dependencies]
 rescue-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile.workspace = true
 proptest.workspace = true
+memchr = "2"
 
 [lints]
 workspace = true

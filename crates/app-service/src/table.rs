@@ -3,7 +3,7 @@
 use crate::{Ctx, ExportSummary, Failed, Item, Preview, Result, Session};
 use rescue_core::Exporter;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct Record {
     /// Output table; also the item's category.
@@ -14,13 +14,23 @@ pub struct Record {
 pub struct TableSession {
     items: Vec<Item>,
     records: Vec<Record>,
+    protected: Vec<PathBuf>,
 }
 
 impl TableSession {
     /// `items` and `records` run in parallel.
     pub fn new(items: Vec<Item>, records: Vec<Record>) -> Self {
         assert_eq!(items.len(), records.len());
-        Self { items, records }
+        Self {
+            items,
+            records,
+            protected: vec![],
+        }
+    }
+    /// Folders that exports must never write into.
+    pub fn protect(mut self, folders: Vec<PathBuf>) -> Self {
+        self.protected = folders;
+        self
     }
 }
 
@@ -44,7 +54,7 @@ impl Session for TableSession {
         })
     }
     fn export(&self, picks: &[usize], dest: &Path, ctx: &Ctx) -> Result<ExportSummary> {
-        let exporter = Exporter::new(dest, &[])?;
+        let exporter = Exporter::new(dest, &self.protected)?;
         let job = ctx.stage("Saving tables", false);
         job.set_total(picks.len() as u64);
         let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();

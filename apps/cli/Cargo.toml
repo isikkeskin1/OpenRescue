@@ -1,0 +1,26 @@
+[package]
+name = "openrescue-cli"
+description = "Command line for OpenRescue"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "openrescue"
+path = "src/main.rs"
+
+[dependencies]
+app-service = { path = "../../crates/app-service" }
+clap = { version = "4.5", features = ["derive"] }
+rpassword = "7.4"
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

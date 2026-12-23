@@ -10,11 +10,27 @@ publish.workspace = true
 
 [dependencies]
 rescue-core.workspace = true
+acquisition-engine = { path = "../acquisition-engine" }
+backup-engine = { path = "../backup-engine" }
+carving-engine = { path = "../carving-engine" }
+database-engine = { path = "../database-engine" }
 device-manager = { path = "../device-manager" }
+filesystem-engine = { path = "../filesystem-engine" }
+base64 = "0.22"
+zeroize = "1.9"
 serde.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+rusqlite = { version = "0.44", features = ["bundled"] }
+# Used by the backup fixtures shared with backup-engine.
+aes = "0.9"
+aes-kw = "0.3"
+cbc = "0.2"
+plist = "1.11"
+pbkdf2 = "0.13"
+sha1 = "0.11"
+sha2.workspace = true
 
 [lints]
 workspace = true

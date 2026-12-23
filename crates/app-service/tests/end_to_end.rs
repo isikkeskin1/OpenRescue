@@ -1,0 +1,286 @@
+//! Drives the application layer the way the interface does, from opening a
+//! source to files on disk.
+
+#[path = "../../filesystem-engine/tests/common/mod.rs"]
+#[allow(unused_imports)]
+mod common;
+#[path = "../../backup-engine/src/testkit.rs"]
+#[allow(dead_code)]
+mod testkit;
+
+use app_service::storage::{self, ScanOptions, Target};
+use app_service::{Ctx, Outcome, Preview, Session, backup, database};
+use common::{Volume, fat::FatVolume};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use testkit::{Fixture, PASSWORD};
+
+const PNG1: &[u8] = include_bytes!("data/1.png");
+const PNG2: &[u8] = include_bytes!("data/2.png");
+
+fn session(o: Outcome) -> Arc<dyn Session> {
+    o.session.expect("a session")
+}
+
+fn index(s: &dyn Session, name: &str) -> usize {
+    let found: Vec<_> = (0..s.items().len())
+        .filter(|&i| s.items()[i].name == name)
+        .collect();
+    assert_eq!(found.len(), 1, "{name}");
+    found[0]
+}
+
+fn saved(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in fs::read_dir(d).unwrap() {
+            let e = e.unwrap();
+            if e.path().is_dir() {
+                todo.push(e.path());
+            } else {
+                let name = e.file_name().into_string().unwrap();
+                out.insert(name, fs::read(e.path()).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// A partitioned disk: one picture before the partition, one deleted in it.
+fn disk() -> Vec<u8> {
+    let mut v = FatVolume::new(16, 5000, 1);
+    let gone = v.add(0, "holiday photo.png", PNG1);
+    v.add(0, "kept.txt", b"still here");
+    v.delete(gone);
+    let volume = v.image();
+    let start = 128;
+    let mut disk = vec![0u8; start * 512];
+    disk[20 * 512..20 * 512 + PNG2.len()].copy_from_slice(PNG2);
+    disk[446 + 4] = 6;
+    disk[446 + 8..446 + 12].copy_from_slice(&(start as u32).to_le_bytes());
+    let sectors = (volume.len() / 512) as u32;
+    disk[446 + 12..446 + 16].copy_from_slice(&sectors.to_le_bytes());
+    disk[510..512].copy_from_slice(&[0x55, 0xAA]);
+    disk.extend(volume);
+    disk
+}
+
+#[test]
+fn a_disk_image_is_scanned_and_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("card.img");
+    let content = disk();
+    fs::write(&path, &content).unwrap();
+    let target = Target::Image { path: path.clone() };
+    let info = storage::inspect(&target).unwrap();
+    assert_eq!(info.partitions.len(), 1);
+    assert_eq!(info.partitions[0].index, 1);
+
+    let options = ScanOptions {
+        partition: None,
+        undelete: true,
+        carve: true,
+        existing: true,
+    };
+    let s = session(storage::scan(&target, options, &Ctx::default()).unwrap());
+    // The deleted picture is found twice and must be listed once, by name.
+    let pictures: Vec<_> = s
+        .items()
+        .iter()
+        .filter(|i| i.category == "Photos")
+        .collect();
+    assert_eq!(pictures.len(), 2, "{pictures:?}");
+    let gone = index(&*s, "holiday photo.png");
+    assert_eq!(s.items()[gone].state, "deleted");
+    assert!(matches!(
+        s.preview(gone).unwrap(),
+        Preview::Image {
+            mime: "image/png",
+            ..
+        }
+    ));
+    assert!(matches!(
+        s.preview(index(&*s, "kept.txt")).unwrap(),
+        Preview::Text { text } if text == "still here"
+    ));
+
+    let out = dir.path().join("out");
+    let all: Vec<usize> = (0..s.items().len()).collect();
+    let r = s.export(&all, &out, &Ctx::default()).unwrap();
+    assert_eq!(r.failed, []);
+    let files = saved(&out);
+    assert_eq!(files["holiday photo.png"], PNG1);
+    assert!(files.values().any(|f| f == PNG2));
+    assert_eq!(files["kept.txt"], b"still here");
+    assert_eq!(fs::read(&path).unwrap(), content, "the image was changed");
+
+    // Only the partition: the picture before it is out of reach.
+    let part = ScanOptions {
+        partition: Some(1),
+        ..options
+    };
+    let s = session(storage::scan(&target, part, &Ctx::default()).unwrap());
+    assert_eq!(
+        s.items().iter().filter(|i| i.category == "Photos").count(),
+        1
+    );
+}
+
+#[test]
+fn a_drive_is_copied_and_never_over_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("card.img");
+    let content = disk();
+    fs::write(&path, &content).unwrap();
+    let target = Target::Image { path: path.clone() };
+    assert!(storage::image(&target, &path, &Ctx::default()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), content);
+    let copy = dir.path().join("copy.img");
+    storage::image(&target, &copy, &Ctx::default()).unwrap();
+    assert_eq!(fs::read(&copy).unwrap(), content);
+}
+
+#[test]
+fn an_encrypted_backup_is_opened_and_saved() {
+    let f = Fixture::encrypted();
+    let open = |p: Option<&str>| {
+        let p = p.map(|p| backup::Password::new(p.into()));
+        backup::open(&f.root, p, &Ctx::default())
+    };
+    assert_eq!(open(None).err().unwrap().code, "password_required");
+    assert_eq!(open(Some("no")).err().unwrap().code, "wrong_password");
+    let s = session(open(Some(PASSWORD)).unwrap());
+    assert_eq!(s.items().len(), f.files.len());
+    let note = index(&*s, "note.txt");
+    assert!(matches!(s.preview(note).unwrap(), Preview::Text { .. }));
+
+    let all: Vec<usize> = (0..s.items().len()).collect();
+    // Nothing may be saved into the backup itself.
+    let inside = f.root.join("out");
+    let e = s.export(&all, &inside, &Ctx::default()).err().unwrap();
+    assert_eq!(e.code, "destination");
+    let out = f.parent().join("out");
+    let r = s.export(&all, &out, &Ctx::default()).unwrap();
+    assert_eq!(r.failed, []);
+    let files = saved(&out);
+    for (_, path, data) in &f.files {
+        assert_eq!(&files[path.rsplit('/').next().unwrap()], data, "{path}");
+    }
+    assert_eq!(
+        backup::verify(&*s, &Ctx::default()).unwrap().warnings,
+        [""; 0]
+    );
+    fs::remove_file(f.on_disk("AppDomain-com.example.app", "Library/one")).unwrap();
+    assert!(
+        !backup::verify(&*s, &Ctx::default())
+            .unwrap()
+            .warnings
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_backup_without_its_index_still_gives_files() {
+    let f = Fixture::plain();
+    fs::remove_file(f.root.join("Manifest.db")).unwrap();
+    let o = backup::open(&f.root, None, &Ctx::default()).unwrap();
+    assert!(!o.warnings.is_empty());
+    let s = session(o);
+    let kind = backup::RecordKind::Messages;
+    assert_eq!(
+        backup::records(&*s, kind, &Ctx::default())
+            .err()
+            .unwrap()
+            .code,
+        "unsupported"
+    );
+    let out = f.parent().join("out");
+    let photo = (0..s.items().len())
+        .find(|&i| s.items()[i].category == "Photos")
+        .unwrap();
+    s.export(&[photo], &out, &Ctx::default()).unwrap();
+    let files = saved(&out);
+    assert!(
+        f.files
+            .iter()
+            .any(|(_, _, d)| files.values().any(|x| x == d))
+    );
+
+    // Encrypted files are useless without the index, and that is said.
+    let f = Fixture::encrypted();
+    fs::remove_file(f.root.join("Manifest.db")).unwrap();
+    let e = backup::open(&f.root, None, &Ctx::default()).err().unwrap();
+    assert!(e.message.contains("cannot be decrypted"), "{e}");
+}
+
+#[test]
+fn contacts_become_a_table() {
+    let (db, _) = testkit::database(
+        "CREATE TABLE ABPerson (ROWID INTEGER PRIMARY KEY, First TEXT, Last TEXT, Organization TEXT);
+         CREATE TABLE ABMultiValue (UID INTEGER PRIMARY KEY, record_id INTEGER, property INTEGER,
+           identifier INTEGER, label INTEGER, value TEXT);
+         CREATE TABLE ABMultiValueLabel (value TEXT);
+         INSERT INTO ABPerson VALUES (1, 'Ada', 'Lovelace', NULL), (2, NULL, NULL, '=cmd()');
+         INSERT INTO ABMultiValue VALUES (1, 1, 3, 0, NULL, '+90 555 000 00 00');",
+        None,
+    );
+    let f = Fixture::build(
+        None,
+        &[("HomeDomain", "Library/AddressBook/AddressBook.sqlitedb", db)],
+    );
+    let s = session(backup::open(&f.root, None, &Ctx::default()).unwrap());
+    let kind = backup::RecordKind::Contacts;
+    let t = session(backup::records(&*s, kind, &Ctx::default()).unwrap());
+    let ada = index(&*t, "Ada Lovelace");
+    let Preview::Fields { fields } = t.preview(ada).unwrap() else {
+        panic!("fields expected")
+    };
+    assert!(fields.contains(&("phone".into(), "+90 555 000 00 00".into())));
+    let out = f.parent().join("out");
+    t.export(&[0, 1], &out, &Ctx::default()).unwrap();
+    let csv = String::from_utf8(saved(&out).remove("contacts.csv").unwrap()).unwrap();
+    assert!(csv.contains("\"'=cmd()\""), "{csv}");
+    let calls = backup::RecordKind::Calls;
+    let e = backup::records(&*s, calls, &Ctx::default()).err().unwrap();
+    assert!(e.message.contains("only in encrypted"));
+}
+
+#[test]
+fn deleted_rows_are_found_and_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "PRAGMA secure_delete = OFF;
+         CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, stars INTEGER);",
+    )
+    .unwrap();
+    for i in 0..40 {
+        let body = format!("note number {i} with some text in it");
+        db.execute("INSERT INTO notes (body, stars) VALUES (?1, ?2)", (body, i))
+            .unwrap();
+    }
+    db.execute("DELETE FROM notes WHERE id = 20", []).unwrap();
+    db.close().unwrap();
+    let before = fs::read(&path).unwrap();
+    let s = session(database::open(&path, &Ctx::default()).unwrap());
+    let live = s.items().iter().filter(|i| i.state == "existing").count();
+    let tables: std::collections::BTreeSet<_> = s.items().iter().map(|i| &i.category).collect();
+    assert_eq!(live, 39, "{tables:?}");
+    let gone: Vec<usize> = (0..s.items().len())
+        .filter(|&i| s.items()[i].state != "existing")
+        .collect();
+    assert_eq!(gone.len(), 1);
+    assert_eq!(
+        s.items()[gone[0]].name,
+        "note number 19 with some text in it"
+    );
+    let out = dir.path().join("out");
+    s.export(&gone, &out, &Ctx::default()).unwrap();
+    let csv = String::from_utf8(saved(&out).remove("notes.csv").unwrap()).unwrap();
+    assert!(csv.contains("note number 19"), "{csv}");
+    assert_eq!(fs::read(&path).unwrap(), before);
+}

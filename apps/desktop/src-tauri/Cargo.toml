@@ -1,0 +1,27 @@
+[package]
+name = "openrescue-desktop"
+description = "OpenRescue desktop application"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "OpenRescue"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = "2.8"
+
+[dependencies]
+app-service = { path = "../../../crates/app-service" }
+rescue-core.workspace = true
+device-manager = { path = "../../../crates/device-manager" }
+serde.workspace = true
+tauri = "2.13"
+tauri-plugin-dialog = "2.9"
+
+[lints]
+workspace = true

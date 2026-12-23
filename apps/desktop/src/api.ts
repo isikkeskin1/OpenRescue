@@ -57,7 +57,7 @@ export interface JobStatus {
 }
 export interface BackupInfo {
   path: string; device_name: string | null; product_type: string | null; os_version: string | null;
-  last_backup: number | null; encrypted: boolean; complete: boolean; problems: string[];
+  last_backup: number | null; encrypted: boolean | null; complete: boolean | null; problems: string[];
 }
 export interface AdbDevice { id: string; model: string; state: string; hint: string; ready: boolean }
 export interface AdbStatus { server: boolean; adb_path: string | null; devices: AdbDevice[] }
@@ -81,7 +81,7 @@ export interface Api {
   closeSession(session: number): Promise<void>;
   backups(extra: string | null): Promise<BackupInfo[]>;
   openBackup(path: string, password: string | null): Promise<number>;
-  backupRecords(session: number, kind: "messages" | "contacts" | "calls"): Promise<number>;
+  backupRecords(session: number, kind: "messages" | "contacts" | "calls" | "notes"): Promise<number>;
   verifyBackup(session: number): Promise<number>;
   openDatabase(path: string): Promise<number>;
   adbStatus(): Promise<AdbStatus>;

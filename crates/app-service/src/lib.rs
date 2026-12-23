@@ -1,9 +1,12 @@
 //! Application layer: everything an interface needs, with no interface in it.
 
 pub mod android;
+pub mod backup;
+pub mod database;
 pub mod jobs;
 pub mod query;
 pub mod session;
+pub mod storage;
 pub mod table;
 
 pub use jobs::{Ctx, ExportSummary, Failed, JobStatus, Jobs, Outcome};

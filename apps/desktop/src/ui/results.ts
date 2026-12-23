@@ -13,7 +13,7 @@ const CARD = 158;
 
 const stateText: Record<string, string> = {
   existing: "Existing", deleted: "Deleted", backup_copy: "Backup copy",
-  cached: "Cached", carved: "Found by content", superseded: "Older version",
+  cached: "Cached", carved: "Found by content", superseded: "Older version", unknown: "Unclear",
 };
 const integrityText: Record<string, string> = { unchecked: "Not checked", valid: "Complete", partial: "Partial", corrupt: "Damaged" };
 const levels = ["low", "medium", "high", "verified"];

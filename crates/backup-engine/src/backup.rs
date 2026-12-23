@@ -375,7 +375,8 @@ impl Backup {
 
     /// Compares the index with the files in the folder.
     pub fn verify(&self, job: &Job) -> Result<VerifyReport> {
-        let disk = self.disk(job)?;
+        // Listed anew: the folder may have changed since the backup was opened.
+        let disk = list_disk(&self.root, job)?;
         let mut report = VerifyReport::default();
         let mut known = HashSet::with_capacity(disk.files.len());
         let mut unreadable = 0;

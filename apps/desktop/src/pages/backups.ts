@@ -32,7 +32,7 @@ export function backupsPage(host: PageHost): HTMLElement {
     const name = b.device_name ?? t("Unnamed device");
     const facts = [b.product_type, b.os_version && `iOS ${b.os_version}`, date(b.last_backup)].filter(Boolean).join(" · ");
     const el = row(TabletSmartphone, name, h("span", {}, facts, b.problems.length > 0 && h("span", { class: "warn-text" }, ` ${b.problems.join(" ")}`)), null, "accent");
-    if (!b.complete) el.append(h("span", { class: "pill medium" }, t("Incomplete")));
+    if (b.complete === false) el.append(h("span", { class: "pill medium" }, t("Incomplete")));
     if (b.encrypted) el.append(h("span", { class: "pill" }, t("Encrypted")));
     el.append(button(t("Open"), () => void openBackup(b, name), "plain", { "aria-label": t("Open {name}", { name }) }, b.encrypted ? Lock : undefined));
     return el;
@@ -40,7 +40,7 @@ export function backupsPage(host: PageHost): HTMLElement {
   async function openBackup(b: BackupInfo, name: string): Promise<void> {
     let password: string | null = null;
     let reason = t("This backup is encrypted. Enter its password to open it.");
-    let ask = b.encrypted;
+    let ask = b.encrypted === true;
     for (;;) {
       if (ask) {
         password = await askPassword(reason);
@@ -68,8 +68,8 @@ export function backupsPage(host: PageHost): HTMLElement {
   function opened(session: number, name: string, warnings: string[]): void {
     host.setSession(session);
     const view = h("div", { class: "stack" }, resultsView(session));
-    const tabs: [string, "files" | "messages" | "contacts" | "calls"][] = [
-      [t("Files"), "files"], [t("Messages"), "messages"], [t("Contacts"), "contacts"], [t("Calls"), "calls"]];
+    const tabs: [string, "files" | "messages" | "contacts" | "calls" | "notes"][] = [
+      [t("Files"), "files"], [t("Messages"), "messages"], [t("Contacts"), "contacts"], [t("Calls"), "calls"], [t("Notes"), "notes"]];
     let records: number | null = null;
     const buttons = tabs.map(([text, id]) => h("button", { type: "button", "aria-pressed": String(id === "files"), onclick: () => void show(id) }, text));
     async function show(id: (typeof tabs)[number][1]): Promise<void> {
