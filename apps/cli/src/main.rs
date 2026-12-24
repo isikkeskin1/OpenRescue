@@ -24,11 +24,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List connected drives.
+    /// List connected drives and disks.
     Drives,
     /// Show the partitions of a drive or disk image.
     Inspect { source: String },
-    /// Find deleted files on a drive (such as E:) or in a disk image.
+    /// Find deleted files on a drive (such as E:), a whole disk (such as disk1) or in an image.
     Scan {
         source: String,
         /// Partition number from `inspect`. The default is all of them.
@@ -43,6 +43,9 @@ enum Command {
         /// Include files that are not deleted.
         #[arg(long)]
         existing: bool,
+        /// Also look for partitions that were deleted or lost.
+        #[arg(long, conflicts_with_all = ["partition", "no_undelete"])]
+        lost: bool,
         #[command(flatten)]
         out: Output,
     },
@@ -82,6 +85,9 @@ enum Show {
     Contacts,
     Calls,
     Notes,
+    Whatsapp,
+    /// Deleted messages still inside the databases of Messages and WhatsApp.
+    DeletedMessages,
 }
 
 #[derive(Args)]
@@ -103,7 +109,14 @@ struct Output {
 fn target(source: &str) -> Target {
     let b = source.as_bytes();
     let drive = matches!(b, [c, b':'] | [c, b':', b'\\' | b'/'] if c.is_ascii_alphabetic());
-    if drive {
+    let disk = source
+        .to_ascii_lowercase()
+        .strip_prefix("disk")
+        .and_then(|n| n.parse().ok());
+    // A file of that name wins; `./disk1` is never needed.
+    if let (Some(number), false) = (disk, Path::new(source).exists()) {
+        Target::Disk { number }
+    } else if drive {
         Target::Volume {
             root: format!("{}:\\", source[..1].to_ascii_uppercase()),
         }
@@ -274,9 +287,23 @@ fn execute(cli: Cli) -> Result<bool> {
     match cli.command {
         Command::Drives => {
             let list = storage::volumes()?;
+            let disks = storage::disks()?;
             if cli.json {
-                json(&list)?;
+                json(&serde_json::json!({ "drives": list, "disks": disks }))?;
             } else {
+                for d in disks {
+                    let on = if d.letters.is_empty() {
+                        "no drive letter".into()
+                    } else {
+                        d.letters.join(" ")
+                    };
+                    print(&format!(
+                        "disk{:<4} {:>20} {} ({on})",
+                        d.number,
+                        d.total.map_or("unknown".into(), |n| n.to_string()),
+                        clean(&d.model)
+                    ))?;
+                }
                 for v in list {
                     print(&format!(
                         "{:<4} {:<8} {:>16} {}",
@@ -314,6 +341,7 @@ fn execute(cli: Cli) -> Result<bool> {
             carve,
             no_undelete,
             existing,
+            lost,
             out,
         } => {
             let options = ScanOptions {
@@ -321,6 +349,7 @@ fn execute(cli: Cli) -> Result<bool> {
                 undelete: !no_undelete,
                 carve,
                 existing,
+                lost,
             };
             let t = target(&source);
             let s = run(&sessions, move |ctx| storage::scan(&t, options, ctx))?;
@@ -363,6 +392,8 @@ fn execute(cli: Cli) -> Result<bool> {
                 Show::Contacts => RecordKind::Contacts,
                 Show::Calls => RecordKind::Calls,
                 Show::Notes => RecordKind::Notes,
+                Show::Whatsapp => RecordKind::Whatsapp,
+                Show::DeletedMessages => RecordKind::DeletedMessages,
             };
             let b = sessions.get(id)?;
             let s = run(&sessions, move |ctx| backup::records(&*b, kind, ctx))?;

@@ -13,10 +13,13 @@ pub enum Situation {
     Transfer,
     Backup,
     Computer,
+    Unreadable,
+    Hacked,
+    BeforePaying,
 }
 
 impl Situation {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 11] = [
         Self::Deleted,
         Self::BrokenPhone,
         Self::LockedOut,
@@ -25,6 +28,9 @@ impl Situation {
         Self::Transfer,
         Self::Backup,
         Self::Computer,
+        Self::Unreadable,
+        Self::Hacked,
+        Self::BeforePaying,
     ];
 }
 
@@ -45,6 +51,8 @@ pub struct Plan {
     pub situation: Situation,
     pub summary: &'static str,
     pub first: &'static [&'static str],
+    /// Signs of a dishonest offer. Empty for most situations.
+    pub signs: &'static [&'static str],
     pub steps: &'static [Step],
     pub limits: &'static [&'static str],
     /// The part of the application that helps, if any does.
@@ -73,14 +81,47 @@ macro_rules! link {
 const APPLE_ACCOUNT: Link = link!("Apple account recovery", "https://iforgot.apple.com/");
 const APPLE_FIND: Link = link!("Find My", "https://www.icloud.com/find");
 const APPLE_RESTORE: Link = link!(
-    "Apple: update or restore in recovery mode",
-    "https://support.apple.com/en-us/102561",
+    "Apple: if the Restore screen appears",
+    "https://support.apple.com/en-us/108969",
 );
 const GOOGLE_ACCOUNT: Link = link!(
     "Google account recovery",
     "https://accounts.google.com/signin/recovery",
 );
 const GOOGLE_FIND: Link = link!("Google Find Hub", "https://www.google.com/android/find");
+
+const APPLE_PHOTOS: Link = link!(
+    "Apple: recover deleted photos",
+    "https://support.apple.com/en-us/124460",
+);
+const APPLE_LOCK: Link = link!(
+    "Apple: remove Activation Lock",
+    "https://support.apple.com/en-us/108934",
+);
+const APPLE_PASSCODE: Link = link!(
+    "Apple: forgotten passcode",
+    "https://support.apple.com/en-us/118430",
+);
+const GOOGLE_PHOTOS: Link = link!(
+    "Google Photos: trash",
+    "https://support.google.com/photos/answer/6128858",
+);
+const WHATSAPP_RESTORE: Link = link!(
+    "WhatsApp: restore chats",
+    "https://faq.whatsapp.com/618575946635920",
+);
+
+/// Each is a warning, not proof. Kept free of names of companies.
+const SIGNS: &[&str] = &[
+    "It guarantees success, or names a success rate, before anyone has looked at your device.",
+    "It says it can remove an iPhone's Activation Lock, or unlock any phone and keep the data.",
+    "It lists hundreds of \"found\" files but will not open one for you until you pay.",
+    "It says it recovers deleted photos from inside a modern phone without any backup.",
+    "It contacted you first, by phone, message, comment or a pop-up warning.",
+    "It wants gift cards, cryptocurrency, or a transfer to a private person.",
+    "It asks for your passcode, account password or a code sent to you, or for remote control of your computer.",
+    "It has no address, no company name and no written price.",
+];
 
 pub fn plan(situation: Situation) -> Plan {
     use Situation::*;
@@ -101,11 +142,11 @@ pub fn plan(situation: Situation) -> Plan {
             &[
                 step!(
                     "Check the easy places",
-                    "Look in the Recycle Bin, in Recently Deleted on the phone, and in any cloud library.",
+                    "Look in the Recycle Bin, in Recently Deleted on the phone, and in the trash of your cloud library. Apple and Google keep deleted photos there for about 30 days.",
                 ),
                 step!(
                     "Look for an older backup",
-                    "A phone backup made before the deletion still contains the files.",
+                    "A phone backup made before the deletion still contains the files. For messages, open it here and look under Messages, WhatsApp and Deleted messages.",
                 ),
                 step!(
                     "Scan the card or drive",
@@ -118,7 +159,7 @@ pub fn plan(situation: Situation) -> Plan {
                 "Most files deleted from an SSD, because the drive erases them itself.",
             ],
             Some("storage"),
-            &[],
+            &[APPLE_PHOTOS, GOOGLE_PHOTOS, WHATSAPP_RESTORE],
         ),
         BrokenPhone => (
             "What you can save depends on whether the phone still turns on and had already trusted a computer.",
@@ -167,6 +208,10 @@ pub fn plan(situation: Situation) -> Plan {
                     "A backup on your computer can be read here. An encrypted one needs its password.",
                 ),
                 step!(
+                    "Bought it used?",
+                    "The previous owner can remove the phone from their account over the web. With a proof of purchase, you can ask Apple itself.",
+                ),
+                step!(
                     "Reset as a last resort",
                     "The official reset erases the phone. You will still need the account that was signed in on it.",
                 ),
@@ -177,7 +222,7 @@ pub fn plan(situation: Situation) -> Plan {
                 "Opening an encrypted backup without its password.",
             ],
             Some("backups"),
-            &[APPLE_ACCOUNT, GOOGLE_ACCOUNT],
+            &[APPLE_ACCOUNT, GOOGLE_ACCOUNT, APPLE_PASSCODE, APPLE_LOCK],
         ),
         WontStart => (
             "Many start-up problems can be fixed without losing data, if you avoid the options that erase.",
@@ -300,11 +345,154 @@ pub fn plan(situation: Situation) -> Plan {
                 "https://account.microsoft.com/devices/recoverykey",
             )],
         ),
+        Unreadable => (
+            "A drive that looks empty or asks to be formatted has often lost only its table of contents. The files can still be there.",
+            &[
+                "Do not format it, even if Windows asks you to.",
+                "Do not run CHKDSK or a repair tool before the files are safe. They change the drive.",
+                "If it clicks, grinds or keeps disconnecting, turn it off. A laboratory has a better chance.",
+            ],
+            &[
+                step!(
+                    "Rule out simple causes",
+                    "Try another cable, port and computer. Do not use a hub.",
+                ),
+                step!(
+                    "Copy it to an image",
+                    "If the drive is slow or shows errors, copy it first and work on the copy.",
+                ),
+                step!(
+                    "Scan the whole disk",
+                    "Choose it under Whole disks and turn on the search for lost partitions.",
+                ),
+                step!(
+                    "Search by content",
+                    "If no file system is found, this can still find photos and documents, without their names.",
+                ),
+                step!(
+                    "Format it last",
+                    "Do it only after the recovered files open. Do not trust the drive with anything important again.",
+                ),
+            ],
+            &[
+                "Files that were overwritten, for example by a full format.",
+                "A drive with broken electronics or heads. No program can read that.",
+                "An encrypted drive without its password or recovery key.",
+            ],
+            Some("storage"),
+            &[link!(
+                "Find a BitLocker recovery key",
+                "https://account.microsoft.com/devices/recoverykey",
+            )],
+        ),
+        Hacked => (
+            "The services themselves return stolen accounts, for free. Some ransomware can be undone, also for free.",
+            &[
+                "Use a different device that you trust.",
+                "Do not pay anyone who says they can hack the account back. That is a common second scam.",
+                "For ransomware, disconnect the computer from the network and keep the encrypted files.",
+            ],
+            &[
+                step!(
+                    "Secure your email first",
+                    "Whoever has your email can reset everything else. Change its password and sign out other devices.",
+                ),
+                step!(
+                    "Use the official recovery page",
+                    "Open it from the buttons below, not from a search result or a message.",
+                ),
+                step!(
+                    "Turn on two-step sign-in",
+                    "Do this for your email, bank and social accounts, and never tell anyone the codes.",
+                ),
+                step!(
+                    "Ransomware: look for a free key",
+                    "No More Ransom, run with Europol, can tell from an encrypted file whether a free tool exists.",
+                ),
+                step!(
+                    "Look for older copies",
+                    "Deleted originals and backups on other drives may survive. Scan them from another computer.",
+                ),
+            ],
+            &[
+                "Decrypting files of ransomware for which no key was ever published.",
+                "Getting an account back in any way other than through its own service.",
+            ],
+            Some("storage"),
+            &[
+                link!(
+                    "Google: hacked account",
+                    "https://support.google.com/accounts/answer/6294825",
+                ),
+                APPLE_ACCOUNT,
+                link!(
+                    "Instagram: hacked account",
+                    "https://www.instagram.com/hacked/"
+                ),
+                link!(
+                    "Facebook: hacked account",
+                    "https://www.facebook.com/hacked"
+                ),
+                link!("No More Ransom", "https://www.nomoreransom.org/"),
+            ],
+        ),
+        BeforePaying => (
+            "Some of what recovery websites advertise is free elsewhere, and some of it is not possible at all. Two minutes here can save you the money.",
+            &[
+                "Do not pay yet. A real offer will still be there tomorrow.",
+                "Do not share a passcode, a password or a sign-in code.",
+            ],
+            &[
+                step!(
+                    "Find out what is possible",
+                    "Go back and choose what happened. Each page says what cannot be done, by anyone.",
+                ),
+                step!(
+                    "Try the free ways",
+                    "Backups, cloud trash and the maker's own recovery pages cost nothing. Neither does OpenRescue, and it saves everything it finds.",
+                ),
+                step!(
+                    "Know when a laboratory is worth it",
+                    "A drive that clicks, was dropped or is not recognised needs one. So does a dead phone with no backup.",
+                ),
+                step!(
+                    "Get it in writing",
+                    "Ask for the company's name and address, a diagnosis, a fixed price, what you owe if nothing is recovered, and proof that your files open before the final payment.",
+                ),
+                step!(
+                    "Already paid?",
+                    "Ask your bank or card company to reverse the payment. Change every password you shared and remove any remote-control program. Report it to the police or your consumer authority. In the United States that is the FTC.",
+                ),
+            ],
+            &[
+                "Removing Activation Lock, except by the owner's account or by Apple.",
+                "Bringing back files that an SSD or a phone has already erased.",
+                "Opening a properly encrypted backup or drive without its password or key.",
+            ],
+            None,
+            &[
+                APPLE_LOCK,
+                link!("Report fraud (US)", "https://reportfraud.ftc.gov/"),
+                link!(
+                    "FTC: refund and recovery scams",
+                    "https://consumer.ftc.gov/articles/refund-and-recovery-scams",
+                ),
+                link!(
+                    "FTC: tech support scams",
+                    "https://consumer.ftc.gov/articles/how-spot-avoid-and-report-tech-support-scams",
+                ),
+            ],
+        ),
     };
     Plan {
         situation,
         summary,
         first,
+        signs: if situation == BeforePaying {
+            SIGNS
+        } else {
+            &[]
+        },
         steps,
         limits,
         page,

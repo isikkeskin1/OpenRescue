@@ -1,7 +1,7 @@
 //! The only unsafe code in this crate: Win32 calls on locals we own.
 #![allow(unsafe_code)]
 
-use super::{Device, DriveKind, Volume};
+use super::{Device, Disk, DriveKind, Volume};
 use crate::{Error, Result};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -16,8 +16,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, Set
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     DISK_GEOMETRY, FSCTL_ALLOW_EXTENDED_DASD_IO, GET_LENGTH_INFORMATION,
-    IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_GET_DEVICE_NUMBER,
-    STORAGE_DEVICE_NUMBER,
+    IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_LENGTH_INFO,
+    IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_NUMBER,
 };
 
 /// Stops Windows showing "insert a disk" boxes on this thread while alive.
@@ -120,7 +120,74 @@ pub(super) fn disk_number(letter: char) -> Option<u32> {
         .ok()?;
     let mut number = STORAGE_DEVICE_NUMBER::default();
     query(&file, IOCTL_STORAGE_GET_DEVICE_NUMBER, &mut number).ok()?;
-    Some(number.DeviceNumber)
+    // Optical drives are numbered separately from disks.
+    const FILE_DEVICE_DISK: u32 = 7;
+    (number.DeviceType == FILE_DEVICE_DISK).then_some(number.DeviceNumber)
+}
+
+pub(super) fn list_disks() -> Vec<Disk> {
+    let _quiet = QuietErrors::new();
+    // Numbers can have gaps after a disk was unplugged.
+    (0..64)
+        .filter_map(|number| {
+            let file = OpenOptions::new()
+                .access_mode(0)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(format!(r"\\.\PhysicalDrive{number}"))
+                .ok()?;
+            Some(Disk {
+                number,
+                model: model(&file),
+                total: disk_size(&file),
+            })
+        })
+        .collect()
+}
+
+/// `DiskSize` of `DISK_GEOMETRY_EX`, which a 24-byte `DISK_GEOMETRY` precedes.
+fn disk_size(file: &File) -> Option<u64> {
+    let mut out = [0u8; 256];
+    let n = ask(file, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[], &mut out)?;
+    let size = i64::from_le_bytes(out[..n].get(24..32)?.try_into().ok()?);
+    u64::try_from(size).ok().filter(|s| *s > 0)
+}
+
+/// Vendor and product text of a `STORAGE_DEVICE_DESCRIPTOR`.
+fn model(file: &File) -> Option<String> {
+    // A zeroed STORAGE_PROPERTY_QUERY asks for the standard device descriptor.
+    let mut out = [0u8; 1024];
+    let n = ask(file, IOCTL_STORAGE_QUERY_PROPERTY, &[0; 12], &mut out)?;
+    let out = &out[..n];
+    let text = |at: usize| {
+        let start = u32::from_le_bytes(out.get(at..at + 4)?.try_into().ok()?) as usize;
+        let rest = out.get(start..).filter(|_| start > 0)?;
+        let end = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
+        let s = String::from_utf8_lossy(&rest[..end]).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    let words: Vec<String> = [text(12), text(16)].into_iter().flatten().collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// Runs an IOCTL on byte buffers and returns how much was written.
+fn ask(file: &File, code: u32, input: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut returned = 0;
+    // SAFETY: the handle is open and synchronous, and both buffers are valid
+    // for exactly the sizes passed. These codes use buffered transfer, so
+    // alignment does not matter.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            code,
+            input.as_ptr().cast(),
+            input.len() as u32,
+            out.as_mut_ptr().cast(),
+            out.len() as u32,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    (ok != 0).then_some((returned as usize).min(out.len()))
 }
 
 pub(super) fn open_device(path: &str, is_volume: bool) -> Result<Device> {

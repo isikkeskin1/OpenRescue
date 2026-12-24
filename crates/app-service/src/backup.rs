@@ -1,5 +1,6 @@
 //! iPhone and iPad backups as sessions.
 
+use crate::deleted::Failure;
 use crate::query::{confidence_key, state_key};
 use crate::session::export_each;
 use crate::storage::{PREVIEW_LIMIT, doubt, none, preview_bytes};
@@ -9,7 +10,7 @@ use crate::{
 };
 pub use backup_engine::remove_stale_copies;
 use backup_engine::{
-    Backup, BackupError, Category, Chat, ContactValueKind, FileFilter, UnnamedFile,
+    Backup, BackupError, Category, Chat, ContactValueKind, FileFilter, UnnamedFile, WhatsappKind,
     extract_unnamed, reconstruct,
 };
 use rescue_core::{Confidence, State};
@@ -313,17 +314,25 @@ pub enum RecordKind {
     Contacts,
     Calls,
     Notes,
+    Whatsapp,
+    /// Messages and WhatsApp together.
+    DeletedMessages,
 }
 
 #[derive(Default)]
-struct Rows {
+pub(crate) struct Rows {
     items: Vec<Item>,
     records: Vec<Record>,
 }
 
 impl Rows {
+    /// The item added last.
+    pub(crate) fn last(&mut self) -> &mut Item {
+        self.items.last_mut().expect("called after add")
+    }
+
     /// Empty fields are dropped.
-    fn add(
+    pub(crate) fn add(
         &mut self,
         table: &str,
         category: String,
@@ -349,7 +358,7 @@ impl Rows {
 }
 
 /// UTC, so that a saved table means the same on every computer.
-fn utc(seconds: Option<i64>) -> String {
+pub(crate) fn utc(seconds: Option<i64>) -> String {
     let Some(s) = seconds else {
         return String::new();
     };
@@ -397,6 +406,11 @@ pub fn records(s: &dyn Session, kind: RecordKind, ctx: &Ctx) -> Result<Outcome> 
         (BackupError::NotInManifest, RecordKind::Calls) if !b.is_encrypted() => Fault::new(
             "failed",
             "Apple includes the call history only in encrypted backups.",
+        ),
+        (BackupError::NotInManifest, RecordKind::Whatsapp) => Fault::new(
+            "failed",
+            "This backup does not contain WhatsApp. Its own copy in iCloud can only be restored in \
+             WhatsApp itself.",
         ),
         (BackupError::NotInManifest, _) => {
             Fault::new("failed", "This backup does not contain these records.")
@@ -621,6 +635,64 @@ pub fn records(s: &dyn Session, kind: RecordKind, ctx: &Ctx) -> Result<Outcome> 
                 );
             }
             found.warnings
+        }
+        RecordKind::Whatsapp => {
+            let found = b
+                .whatsapp(&ctx.stage("Reading WhatsApp chats", false))
+                .map_err(absent)?;
+            for m in found.messages {
+                let chat = m.chat.unwrap_or_else(|| "Unknown conversation".into());
+                let text = joined([&m.text, &m.caption], "\n");
+                let file = m.media.as_deref().and_then(|p| p.rsplit('/').next());
+                let name = match (m.kind, text.trim(), file) {
+                    (WhatsappKind::Event, ..) => "Group or system event".into(),
+                    (WhatsappKind::Removed, ..) => "Removed by its sender".into(),
+                    (WhatsappKind::Sticker, "", _) => "Sticker".into(),
+                    (WhatsappKind::Poll, "", _) => "Poll".into(),
+                    (_, "", Some(f)) => format!("Attachment: {f}"),
+                    (_, "", None) => "Message without readable text".into(),
+                    (_, t, _) => t.chars().take(120).collect(),
+                };
+                rows.add(
+                    "whatsapp",
+                    chat.clone(),
+                    name,
+                    m.date,
+                    vec![],
+                    vec![
+                        ("date", utc(m.date)),
+                        ("conversation", chat),
+                        (
+                            "from",
+                            if m.from_me {
+                                "Me".into()
+                            } else {
+                                m.sender.unwrap_or_default()
+                            },
+                        ),
+                        ("text", text),
+                        ("attachment", m.media.unwrap_or_default()),
+                        (
+                            "type",
+                            match m.kind {
+                                WhatsappKind::Message => "message",
+                                WhatsappKind::Event => "event",
+                                WhatsappKind::Removed => "removed by sender",
+                                WhatsappKind::Sticker => "sticker",
+                                WhatsappKind::Poll => "poll",
+                            }
+                            .into(),
+                        ),
+                    ],
+                );
+            }
+            found.warnings
+        }
+        RecordKind::DeletedMessages => {
+            crate::deleted::messages(b, &mut rows, ctx).map_err(|e| match e {
+                Failure::Backup(e) => absent(e),
+                Failure::Other(e) => e,
+            })?
         }
     };
     Ok(Outcome {

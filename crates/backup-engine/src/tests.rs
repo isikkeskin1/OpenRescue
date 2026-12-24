@@ -918,3 +918,63 @@ fn unlock_with_real_round_counts() {
     open(&f);
     eprintln!("unlock: {:?}", start.elapsed());
 }
+
+const WHATSAPP: &str = "
+    CREATE TABLE ZWACHATSESSION (Z_PK INTEGER PRIMARY KEY, ZCONTACTJID TEXT, ZPARTNERNAME TEXT);
+    INSERT INTO ZWACHATSESSION VALUES (1, '15550100@s.whatsapp.net', 'Ada'),
+      (2, '15550100-1@g.us', 'Family'), (3, '15550102@s.whatsapp.net', '');
+    CREATE TABLE ZWAGROUPMEMBER (Z_PK INTEGER PRIMARY KEY, ZMEMBERJID TEXT);
+    INSERT INTO ZWAGROUPMEMBER VALUES (7, '15550101@s.whatsapp.net'), (8, '99@lid');
+    CREATE TABLE ZWAPROFILEPUSHNAME (Z_PK INTEGER PRIMARY KEY, ZJID TEXT, ZPUSHNAME TEXT);
+    INSERT INTO ZWAPROFILEPUSHNAME VALUES (1, '15550101@s.whatsapp.net', 'Grace');
+    CREATE TABLE ZWAMEDIAITEM (Z_PK INTEGER PRIMARY KEY, ZMESSAGE INTEGER, ZMEDIALOCALPATH TEXT,
+      ZTITLE TEXT);
+    INSERT INTO ZWAMEDIAITEM VALUES (1, 3, 'Media/a/photo.jpg', 'at the lake'),
+      (2, 4, '../../secret', NULL);
+    CREATE TABLE ZWAMESSAGE (Z_PK INTEGER PRIMARY KEY, ZCHATSESSION INTEGER, ZGROUPMEMBER INTEGER,
+      ZISFROMME INTEGER, ZTEXT TEXT, ZMESSAGEDATE REAL, ZMESSAGETYPE INTEGER);
+    INSERT INTO ZWAMESSAGE VALUES (1, 1, NULL, 0, 'hello', 707521234.5, 0),
+      (2, 1, NULL, 1, 'hi', 707521235, 0), (3, 2, 7, 0, NULL, 707521236, 1),
+      (4, 2, 8, 0, NULL, 707521237, 14), (5, 3, NULL, 0, 'who?', -978307200, 0);";
+
+#[test]
+fn whatsapp_chats_are_read_from_both_apps() {
+    let (db, wal) = database(
+        WHATSAPP,
+        Some("INSERT INTO ZWAMESSAGE VALUES (6, 1, NULL, 0, 'newest', 707521240, 0)"),
+    );
+    let business = "AppDomainGroup-group.net.whatsapp.WhatsAppSMB.shared";
+    let domain = "AppDomainGroup-group.net.whatsapp.WhatsApp.shared";
+    let f = Fixture::build(
+        Some(&BagSpec::default()),
+        &[
+            (domain, "ChatStorage.sqlite", db),
+            (domain, "ChatStorage.sqlite-wal", wal.unwrap()),
+            (domain, "Message/Media/a/photo.jpg", b"jpeg".to_vec()),
+            (business, "ChatStorage.sqlite", database(WHATSAPP, None).0),
+        ],
+    );
+    let b = open(&f);
+    let w = b.whatsapp(&Job::new()).unwrap();
+    assert_eq!((w.messages.len(), w.warnings.len()), (11, 0));
+    let m = &w.messages;
+    let who = |i: usize| (m[i].chat.as_deref().unwrap(), m[i].sender.as_deref());
+    assert_eq!(who(0), ("Ada", Some("Ada")));
+    assert_eq!(who(1), ("Ada", None));
+    assert_eq!(who(2), ("Family", Some("Grace (+15550101)")));
+    assert_eq!(who(3), ("Family", Some("99@lid")));
+    assert_eq!(who(4), ("+15550102", Some("+15550102")));
+    assert_eq!(m[0].date, Some(1_685_828_434));
+    assert_eq!(m[4].date, None);
+    assert_eq!(m[3].kind, WhatsappKind::Removed);
+    assert_eq!(m[3].media, None, "a path may not leave the folder");
+    assert_eq!(m[2].caption.as_deref(), Some("at the lake"));
+    assert_eq!(m[5].text.as_deref(), Some("newest"));
+    let id = m[2].media_id.as_ref().unwrap();
+    assert_eq!(b.read_file(id, &Job::new()).unwrap().0, b"jpeg");
+    // The copy from the other app points into its own domain.
+    assert_ne!(m[8].media_id, m[2].media_id);
+    let plain = Fixture::plain();
+    let e = open(&plain).whatsapp(&Job::new()).err().unwrap();
+    assert!(matches!(e, BackupError::NotInManifest));
+}

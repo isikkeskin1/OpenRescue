@@ -23,13 +23,16 @@ export const mockApi: Api = {
     situation, summary: "Deleted files can often be recovered if the space has not been reused.",
     first: ["Stop using the device or drive.", "Do not install recovery software on it."],
     steps: [{ title: "Check the obvious places", detail: "Look in the Recycle Bin and in Recently Deleted." }, { title: "Scan the drive", detail: "Choose the drive or card the files were on." }],
-    limits: ["Files deleted from an SSD are usually erased by the drive itself."], page: "storage", links: [],
+    limits: ["Files deleted from an SSD are usually erased by the drive itself."], page: "storage", links: [], signs: situation === "before_paying" ? ["It guarantees success before anyone has looked at your device."] : [],
   }),
   openLink: async () => {}, revealFolder: async () => {},
   volumes: async () => [
     { root: "C:\\", label: "Windows", filesystem: "NTFS", kind: "fixed", total: 1e12, free: 2e11 },
     { root: "E:\\", label: "CAMERA", filesystem: "exFAT", kind: "removable", total: 64e9, free: 20e9 },
     { root: "F:\\", label: "", filesystem: "", kind: "removable", total: null, free: null }],
+  disks: async () => [
+    { number: 0, model: "Example SSD 1TB", total: 1e12, letters: ["C:"] },
+    { number: 1, model: "Example USB Disk", total: 64e9, letters: [] }],
   inspect: async (t) => {
     if (t.kind === "volume" && t.root === "C:\\") throw { code: "permission", message: "Windows did not allow direct access to this drive." };
     return { size: 64e9, scheme: "mbr", warnings: [], partitions: [{ index: 1, start: 0, len: 63e9, kind: "exFAT", name: "CAMERA", fs: "exFAT" }] };

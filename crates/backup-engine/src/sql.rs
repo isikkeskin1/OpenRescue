@@ -137,7 +137,7 @@ pub(crate) fn for_rows(
 
 /// Converts Apple time to Unix seconds. iOS 11 changed some columns from
 /// seconds to nanoseconds; the magnitude tells them apart.
-pub(crate) fn apple_time(raw: f64) -> Option<i64> {
+pub fn apple_time(raw: f64) -> Option<i64> {
     if !raw.is_finite() || raw <= 0.0 {
         return None;
     }

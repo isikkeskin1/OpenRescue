@@ -37,6 +37,10 @@ const KNOWN: &[(&str, &str)] = &[
         "AppDomainGroup-group.net.whatsapp.WhatsApp.shared",
         "ChatStorage.sqlite",
     ),
+    (
+        "AppDomainGroup-group.net.whatsapp.WhatsAppSMB.shared",
+        "ChatStorage.sqlite",
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

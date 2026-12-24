@@ -91,6 +91,7 @@ fn a_disk_image_is_scanned_and_saved() {
         undelete: true,
         carve: true,
         existing: true,
+        lost: false,
     };
     let s = session(storage::scan(&target, options, &Ctx::default()).unwrap());
     // The deleted picture is found twice and must be listed once, by name.
@@ -150,6 +151,7 @@ const EVERYTHING: ScanOptions = ScanOptions {
     undelete: true,
     carve: true,
     existing: true,
+    lost: false,
 };
 
 #[test]
@@ -431,4 +433,150 @@ fn deleted_rows_are_found_and_saved() {
     let csv = String::from_utf8(saved(&out).remove("notes.csv").unwrap()).unwrap();
     assert!(csv.contains("note number 19"), "{csv}");
     assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+/// Messages deleted from the databases of both apps, one of them only recently
+/// enough to be found in the write-ahead log.
+#[test]
+fn deleted_messages_are_told_from_live_and_changed_ones() {
+    let sms = "PRAGMA secure_delete=OFF;
+        CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+        INSERT INTO handle VALUES (1, '+15550100');
+        CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT,
+          attributedBody BLOB, handle_id INTEGER, is_from_me INTEGER, date INTEGER, is_read INTEGER);
+        INSERT INTO message VALUES
+          (1, 'guid-1', 'I am still here', NULL, 1, 0, 707521234000000000, 0),
+          (2, 'guid-2', 'the door code is 4711', NULL, 1, 0, 707521235000000000, 0),
+          (3, 'guid-3', 'and I stay as well', NULL, 1, 1, 707521236000000000, 0);";
+    let change = "PRAGMA secure_delete=OFF;
+        UPDATE message SET is_read = 1 WHERE ROWID = 1;
+        DELETE FROM message WHERE ROWID = 2;";
+    let (sms, sms_wal) = testkit::database(sms, Some(change));
+    let chat = "PRAGMA secure_delete=OFF;
+        CREATE TABLE ZWACHATSESSION (Z_PK INTEGER PRIMARY KEY, ZCONTACTJID TEXT, ZPARTNERNAME TEXT);
+        INSERT INTO ZWACHATSESSION VALUES (1, '15550100@s.whatsapp.net', 'Ada');
+        CREATE TABLE ZWAMESSAGE (Z_PK INTEGER PRIMARY KEY, ZCHATSESSION INTEGER, ZISFROMME INTEGER,
+          ZTEXT TEXT, ZMESSAGEDATE REAL, ZMESSAGETYPE INTEGER);
+        INSERT INTO ZWAMESSAGE VALUES (1, 1, 0, 'kept in WhatsApp', 707521234.5, 0),
+          (2, 1, 1, 'removed from WhatsApp', 707521235.5, 0), (3, 1, 0, 'kept too', 707521236.5, 0);
+        DELETE FROM ZWAMESSAGE WHERE Z_PK = 2;";
+    let whatsapp = "AppDomainGroup-group.net.whatsapp.WhatsApp.shared";
+    let f = Fixture::build(
+        None,
+        &[
+            ("HomeDomain", "Library/SMS/sms.db", sms),
+            ("HomeDomain", "Library/SMS/sms.db-wal", sms_wal.unwrap()),
+            (
+                whatsapp,
+                "ChatStorage.sqlite",
+                testkit::database(chat, None).0,
+            ),
+        ],
+    );
+    let before = testkit::snapshot(&f.root);
+    let s = session(backup::open(&f.root, None, &Ctx::default()).unwrap());
+    let kind = backup::RecordKind::DeletedMessages;
+    let o = backup::records(&*s, kind, &Ctx::default()).unwrap();
+    assert!(o.warnings[0].contains("finding none is common"));
+    let t = session(o);
+    let found: Vec<_> = t
+        .items()
+        .iter()
+        .map(|i| (i.category.as_str(), i.name.as_str(), i.state))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("Messages", "the door code is 4711", "deleted"),
+            ("WhatsApp", "removed from WhatsApp", "deleted"),
+        ]
+    );
+    let Preview::Fields { fields } = t.preview(0).unwrap() else {
+        panic!("fields expected")
+    };
+    assert!(fields.contains(&("conversation".into(), "+15550100".into())));
+    assert!(
+        fields.contains(&("date".into(), "2023-06-03T21:40:35Z".into())),
+        "{fields:?}"
+    );
+    assert_eq!(testkit::snapshot(&f.root), before);
+
+    let kind = backup::RecordKind::Whatsapp;
+    let t = session(backup::records(&*s, kind, &Ctx::default()).unwrap());
+    assert_eq!(t.items().len(), 2);
+    assert_eq!(t.items()[0].category, "Ada");
+
+    let none = Fixture::plain();
+    let s = session(backup::open(&none.root, None, &Ctx::default()).unwrap());
+    let e = backup::records(&*s, kind, &Ctx::default()).err().unwrap();
+    assert!(e.message.contains("does not contain WhatsApp"));
+}
+
+#[test]
+fn files_of_a_lost_partition_are_all_listed() {
+    let mut content = disk();
+    // The second partition is on the disk but in no table.
+    let mut lost = FatVolume::new(16, 5000, 1);
+    lost.add(0, "thesis.txt", b"finished at last");
+    let gone = lost.add(0, "draft.txt", b"an older version");
+    lost.delete(gone);
+    content.resize(content.len() + 64 * 512, 0);
+    content.extend(lost.image());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("disk.img");
+    fs::write(&path, &content).unwrap();
+    let target = Target::Image { path };
+    let look = |lost, partition| {
+        let options = ScanOptions {
+            carve: false,
+            existing: false,
+            lost,
+            partition,
+            ..EVERYTHING
+        };
+        let s = session(storage::scan(&target, options, &Ctx::default()).unwrap());
+        let mut names: Vec<_> = s.items().iter().map(|i| i.name.clone()).collect();
+        names.sort();
+        (names, s)
+    };
+    assert_eq!(look(false, None).0, ["holiday photo.png"]);
+    let (names, s) = look(true, None);
+    // "kept.txt" belongs to the known partition and was not asked for.
+    assert_eq!(names, ["draft.txt", "holiday photo.png", "thesis.txt"]);
+    let out = dir.path().join("out");
+    let all: Vec<usize> = (0..s.items().len()).collect();
+    let r = s.export(&all, &out, &Ctx::default()).unwrap();
+    assert_eq!((r.failed, r.problems), (vec![], vec![]));
+    assert_eq!(saved(&out)["thesis.txt"], b"finished at last");
+    assert_eq!(look(true, Some(1)).0, ["holiday photo.png"]);
+
+    // Without any table, the only way in is the search.
+    let bare = dir.path().join("bare.img");
+    content[..512].fill(0);
+    fs::write(&bare, &content).unwrap();
+    let options = ScanOptions {
+        carve: false,
+        lost: true,
+        ..EVERYTHING
+    };
+    let s =
+        session(storage::scan(&Target::Image { path: bare }, options, &Ctx::default()).unwrap());
+    index(&*s, "kept.txt");
+    index(&*s, "thesis.txt");
+}
+
+#[test]
+#[cfg(windows)]
+fn nothing_is_saved_to_a_drive_on_the_disk_being_recovered() {
+    let system = format!("{}\\", std::env::var("SystemDrive").unwrap());
+    let letter = system.trim_end_matches('\\').to_string();
+    let disks = storage::disks().unwrap();
+    let Some(d) = disks.iter().find(|d| d.letters.contains(&letter)) else {
+        return;
+    };
+    let sources = storage::source_volumes(&Target::Disk { number: d.number });
+    let e = storage::check_saving(&sources, system.as_ref())
+        .err()
+        .unwrap();
+    assert_eq!(e.code, "destination");
 }

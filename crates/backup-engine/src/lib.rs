@@ -9,6 +9,7 @@
 
 mod backup;
 mod bplist;
+mod chatdb;
 mod crypto;
 mod discover;
 mod error;
@@ -23,8 +24,10 @@ mod stale;
 mod testkit;
 #[cfg(test)]
 mod tests;
+mod whatsapp;
 
 pub use backup::{Backup, BackupFile, FileFilter, FileIssue, MAX_READ, ScanSummary, VerifyReport};
+pub use chatdb::{ChatApp, ChatDatabase, formatted_text};
 pub use discover::{BackupInfo, discover, discover_in};
 pub use error::{BackupError, Result};
 pub use manifest::Category;
@@ -34,4 +37,6 @@ pub use parsers::{
 };
 pub use reconstruct::{KnownFile, ReconstructReport, UnnamedFile, extract_unnamed, reconstruct};
 pub use sniff::FileKind;
+pub use sql::apple_time;
 pub use stale::remove_stale_copies;
+pub use whatsapp::{Whatsapp, WhatsappKind, WhatsappMessage};

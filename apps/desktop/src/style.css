@@ -94,6 +94,10 @@ input[type="search"], input[type="password"], select { height: 36px; border: 1px
 .grad { background: linear-gradient(95deg, #ff6a5c, #ff8f6b 45%, #ffb27a); background-clip: text; color: transparent; padding-right: .06em; } [data-theme="light"] .grad { background-image: linear-gradient(95deg, #d63c2f, #c2580f); }
 .situations { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; max-width: 1040px; }
 .situation { display: flex; align-items: center; gap: 16px; padding: 17px 20px; transition: transform .3s var(--ease), border-color .2s; } .situation strong { font-size: 15px; } .situation > svg { color: var(--text3); transition: transform .3s var(--ease); }
+.paying { width: 100%; max-width: 1040px; border-color: color-mix(in srgb, var(--amber) 34%, transparent); }
+@media (max-width: 1320px) { .subhead:has(.segment) { flex-wrap: wrap; } .subhead:has(.segment) > div:nth-child(2) { flex-basis: calc(100% - 260px); } }
+@media (max-width: 960px) { .segment[role="group"] button { padding-inline: 11px; } }
+.glass > .fine { padding: 4px 18px 14px; }
 .situation:hover { transform: translateY(-2px); border-color: var(--edge); } .situation:hover > svg { transform: translateX(3px); color: var(--text); }
 .lead { font-size: 17px; line-height: 1.5; color: var(--text2); max-width: 66ch; }
 .plan { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 16px; align-items: start; max-width: 1080px; } .side { display: flex; flex-direction: column; gap: 16px; } .plan h2 { display: flex; gap: 10px; align-items: center; } .side ul { color: var(--text2); } .first h2 svg { color: var(--a1); }

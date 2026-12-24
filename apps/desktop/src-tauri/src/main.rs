@@ -63,6 +63,11 @@ fn inspect(target: storage::Target) -> Result<storage::StorageInfo> {
     storage::inspect(&target)
 }
 
+#[tauri::command(async)]
+fn disks() -> Result<Vec<storage::DiskView>> {
+    storage::disks()
+}
+
 #[tauri::command]
 fn scan(
     app: S,
@@ -71,6 +76,7 @@ fn scan(
     undelete: bool,
     carve: bool,
     existing: bool,
+    lost: bool,
 ) -> u64 {
     app.jobs.start(&app.sessions, move |ctx| {
         let options = storage::ScanOptions {
@@ -78,6 +84,7 @@ fn scan(
             undelete,
             carve,
             existing,
+            lost,
         };
         storage::scan(&target, options, ctx)
     })
@@ -230,6 +237,7 @@ fn main() {
             reveal_folder,
             volumes,
             inspect,
+            disks,
             scan,
             create_image,
             job,

@@ -33,6 +33,28 @@ pub struct Volume {
     pub free: Option<u64>,
 }
 
+/// A whole disk, which may hold several volumes or none that Windows knows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Disk {
+    /// The number in `\\.\PhysicalDriveN`.
+    pub number: u32,
+    /// Maker and model as the disk reports them.
+    pub model: Option<String>,
+    pub total: Option<u64>,
+}
+
+/// Lists physical disks. Needs no administrator rights, unlike reading them.
+pub fn list_disks() -> Result<Vec<Disk>> {
+    #[cfg(windows)]
+    {
+        Ok(win::list_disks())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(unsupported())
+    }
+}
+
 /// Lists drive letters. A drive that cannot be queried is still listed.
 pub fn list_volumes() -> Result<Vec<Volume>> {
     #[cfg(windows)]

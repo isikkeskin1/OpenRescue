@@ -10,13 +10,17 @@ your computer, and the drive or backup you recover from is only ever read.
 > drives or real iPhone backups. If the data matters, make a disk image first
 > and work on the image.
 
+**About to pay a recovery website?** Read
+[Before you pay anyone](docs/BEFORE_YOU_PAY.md) first.
+
 ## What it does
 
 | You have | OpenRescue can |
 |---|---|
 | A drive, memory card or disk image | Find deleted files on FAT, exFAT and NTFS with their names, or search by content when names are lost |
+| A disk that suddenly looks empty | Search it for lost partitions and list their files |
 | A drive that is failing | Copy it to an image, skip unreadable areas, and resume later |
-| An iPhone or iPad backup | Open it, with your password if it is encrypted, and save files, messages, contacts, calls and notes |
+| An iPhone or iPad backup | Open it, with your password if it is encrypted, and save files, messages, WhatsApp chats, contacts, calls and notes. It can also look for deleted messages |
 | An Android phone you can unlock | Copy files both ways over USB |
 | A damaged SQLite database | Read what is left and look for deleted rows |
 
@@ -26,7 +30,7 @@ Every result says how it was found and how far it can be trusted.
 ## What it cannot do
 
 - Bring back files an SSD has erased. Most SSDs erase deleted files within minutes.
-- Recover deleted files from the internal storage of a modern phone.
+- Recover deleted files from the internal storage of a modern phone. An older backup is the way to those.
 - Unlock a phone, guess a password or remove an activation lock. It never will.
 
 ## Build it

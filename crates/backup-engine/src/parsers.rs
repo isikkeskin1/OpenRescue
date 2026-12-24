@@ -19,17 +19,17 @@ use std::path::Path;
 // gigabytes, by repeating one long value in many rows or by compression.
 
 /// All text of one parser together.
-const MAX_TOTAL: usize = 256 << 20;
+pub(crate) const MAX_TOTAL: usize = 256 << 20;
 /// Text of all notes together.
 const MAX_NOTES: usize = 64 << 20;
 /// One decompressed note.
 const MAX_NOTE: u64 = 16 << 20;
 /// The text of a message or the note of a contact.
-const LONG: usize = 16 << 20;
+pub(crate) const LONG: usize = 16 << 20;
 /// Names, titles and paths.
-const NAME: usize = 4096;
+pub(crate) const NAME: usize = 4096;
 /// Addresses, identifiers and labels.
-const SHORT: usize = 1024;
+pub(crate) const SHORT: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Parsed<T> {
@@ -111,14 +111,14 @@ pub struct Attachment {
 }
 
 /// One database being read, with the problems met so far.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     db: Connection,
-    warnings: Vec<String>,
+    pub(crate) warnings: Vec<String>,
     job: &'a Job,
 }
 
 impl<'a> Reader<'a> {
-    fn open(path: &Path, table: &str, job: &'a Job) -> Result<Self> {
+    pub(crate) fn open(path: &Path, table: &str, job: &'a Job) -> Result<Self> {
         let db = sql::open_copy(path)?;
         if columns(&db, table)?.is_empty() {
             return Err(BackupError::Unsupported(format!(
@@ -133,7 +133,13 @@ impl<'a> Reader<'a> {
     }
 
     /// Column 0 is the row id and `cols` follow. A missing table has no rows.
-    fn each(&mut self, table: &str, cols: &[&str], what: &str, f: impl FnMut(&Row)) -> Result<()> {
+    pub(crate) fn each(
+        &mut self,
+        table: &str,
+        cols: &[&str],
+        what: &str,
+        f: impl FnMut(&Row),
+    ) -> Result<()> {
         let query = select(&self.db, table, cols)?;
         for_rows(&self.db, query, what, &mut self.warnings, self.job, f)
     }
@@ -141,13 +147,13 @@ impl<'a> Reader<'a> {
 
 /// Hands out text while there is room for it. Text that does not fit is left
 /// out whole, because a shortened address or name would be a wrong one.
-struct Texts {
+pub(crate) struct Texts {
     room: usize,
     left_out: u64,
 }
 
 impl Texts {
-    fn new(room: usize) -> Self {
+    pub(crate) fn new(room: usize) -> Self {
         Self { room, left_out: 0 }
     }
 
@@ -162,7 +168,7 @@ impl Texts {
         fits
     }
 
-    fn read(&mut self, r: &Row, i: usize, max: usize) -> Option<String> {
+    pub(crate) fn read(&mut self, r: &Row, i: usize, max: usize) -> Option<String> {
         // Measured before it is copied. Repairing invalid UTF-8 can lengthen
         // it, so what counts is the length afterwards.
         if blob(r, i).is_some_and(|b| b.len() > max.min(self.room)) {
@@ -174,7 +180,7 @@ impl Texts {
     }
 
     /// A copy is new memory and is booked like the original.
-    fn copy(&mut self, s: &str) -> Option<String> {
+    pub(crate) fn copy(&mut self, s: &str) -> Option<String> {
         self.fits(s.len(), usize::MAX).then(|| s.to_string())
     }
 
@@ -190,7 +196,7 @@ impl Texts {
         }
     }
 
-    fn report(&self, warnings: &mut Vec<String>) {
+    pub(crate) fn report(&self, warnings: &mut Vec<String>) {
         if self.left_out > 0 {
             warnings.push(format!(
                 "{} texts were left out because they are too long, or too much text in total.",
@@ -367,7 +373,7 @@ fn attachment_id(filename: &str) -> Option<String> {
 /// Finds the string of an `NSAttributedString` in Apple's typedstream format
 /// without decoding the rest: the class name, a few bytes, `+`, a length and
 /// UTF-8 text.
-fn attributed_text(blob: &[u8]) -> Option<String> {
+pub(crate) fn attributed_text(blob: &[u8]) -> Option<String> {
     const CLASS: &[u8] = b"NSString";
     let mut rest = blob;
     while let Some(at) = rest.windows(CLASS.len()).position(|w| w == CLASS) {

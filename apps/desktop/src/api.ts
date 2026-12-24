@@ -4,7 +4,8 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 
 export type Situation =
   | "deleted" | "broken_phone" | "locked_out" | "wont_start"
-  | "lost_phone" | "transfer" | "backup" | "computer";
+  | "lost_phone" | "transfer" | "backup" | "computer"
+  | "unreadable" | "hacked" | "before_paying";
 export type Page = "home" | "storage" | "backups" | "android" | "database" | "settings";
 
 export interface Step { title: string; detail: string }
@@ -12,6 +13,8 @@ export interface Plan {
   situation: Situation;
   summary: string;
   first: string[];
+  /** Signs of a dishonest offer. */
+  signs: string[];
   steps: Step[];
   limits: string[];
   page: Page | null;
@@ -21,7 +24,9 @@ export interface Plan {
 export interface Volume {
   root: string; label: string; filesystem: string; kind: string; total: number | null; free: number | null;
 }
-export type Target = { kind: "image"; path: string } | { kind: "volume"; root: string };
+export type Target = { kind: "image"; path: string } | { kind: "volume"; root: string } | { kind: "disk"; number: number };
+export interface Disk { number: number; model: string; total: number | null; letters: string[] }
+export type RecordKind = "messages" | "contacts" | "calls" | "notes" | "whatsapp" | "deleted_messages";
 export interface Partition {
   index: number; start: number; len: number; kind: string; name: string; fs: string | null;
 }
@@ -72,8 +77,9 @@ export interface Api {
   openLink(url: string): Promise<void>;
   revealFolder(path: string): Promise<void>;
   volumes(): Promise<Volume[]>;
+  disks(): Promise<Disk[]>;
   inspect(target: Target): Promise<StorageInfo>;
-  scan(target: Target, partition: number | null, undelete: boolean, carve: boolean, existing: boolean): Promise<number>;
+  scan(target: Target, partition: number | null, undelete: boolean, carve: boolean, existing: boolean, lost: boolean): Promise<number>;
   createImage(target: Target, out: string): Promise<number>;
   job(id: number): Promise<JobStatus>;
   cancel(id: number): Promise<void>;
@@ -86,7 +92,7 @@ export interface Api {
   closeSession(session: number): Promise<void>;
   backups(extra: string | null): Promise<BackupInfo[]>;
   openBackup(path: string, password: string | null): Promise<number>;
-  backupRecords(session: number, kind: "messages" | "contacts" | "calls" | "notes"): Promise<number>;
+  backupRecords(session: number, kind: RecordKind): Promise<number>;
   verifyBackup(session: number): Promise<number>;
   openDatabase(path: string): Promise<number>;
   adbStatus(): Promise<AdbStatus>;
@@ -106,9 +112,10 @@ const native: Api = {
   openLink: (url) => invoke("open_link", { url }),
   revealFolder: (path) => invoke("reveal_folder", { path }),
   volumes: () => invoke("volumes"),
+  disks: () => invoke("disks"),
   inspect: (target) => invoke("inspect", { target }),
-  scan: (target, partition, undelete, carve, existing) =>
-    invoke("scan", { target, partition, undelete, carve, existing }),
+  scan: (target, partition, undelete, carve, existing, lost) =>
+    invoke("scan", { target, partition, undelete, carve, existing, lost }),
   createImage: (target, out) => invoke("create_image", { target, out }),
   job: (id) => invoke("job", { id }),
   cancel: (id) => invoke("cancel", { id }),

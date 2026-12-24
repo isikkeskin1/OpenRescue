@@ -1,5 +1,5 @@
 import { FolderOpen, Lock, RefreshCw, ShieldCheck, TabletSmartphone } from "lucide";
-import { api, errorCode, errorText, type BackupInfo } from "../api";
+import { api, errorCode, errorText, type BackupInfo, type RecordKind } from "../api";
 import { date, t } from "../i18n";
 import { button, empty, fill, group, h, header, iconButton, limits, list, loading, notice, row, rows, subhead } from "../ui/dom";
 import { askPassword } from "../ui/dialog";
@@ -69,8 +69,8 @@ export function backupsPage(host: PageHost): HTMLElement {
   function opened(session: number, name: string, warnings: string[]): void {
     host.keep(session);
     const view = h("div", { class: "stack" }, resultsView(session));
-    const tabs: [string, "files" | "messages" | "contacts" | "calls" | "notes"][] = [
-      [t("Files"), "files"], [t("Messages"), "messages"], [t("Contacts"), "contacts"], [t("Calls"), "calls"], [t("Notes"), "notes"]];
+    const tabs: [string, "files" | RecordKind][] = [
+      [t("Files"), "files"], [t("Messages"), "messages"], [t("WhatsApp"), "whatsapp"], [t("Deleted messages"), "deleted_messages"], [t("Contacts"), "contacts"], [t("Calls"), "calls"], [t("Notes"), "notes"]];
     let records: number | null = null;
     const buttons = tabs.map(([text, id]) => h("button", { type: "button", "aria-pressed": String(id === "files"), onclick: () => leaving(() => void show(id)) }, text));
     async function show(id: (typeof tabs)[number][1]): Promise<void> {

@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const LIMITS: RecoverOptions = RecoverOptions {
+pub(crate) const LIMITS: RecoverOptions = RecoverOptions {
     include_live: true,
     max_rows: 1_000_000,
     max_bytes: 256 << 20,
@@ -142,6 +142,26 @@ fn text(v: &Value) -> String {
     }
 }
 
+pub(crate) fn uncertain(row: &RecoveredRow) -> Option<String> {
+    let n = row.uncertain_columns.len();
+    (n > 0).then(|| format!("{n} of its values are missing or uncertain."))
+}
+
+/// Where a row was found, in words.
+pub(crate) fn place(found: FoundIn) -> &'static str {
+    match found {
+        FoundIn::BTree => "table",
+        FoundIn::OrphanPage => "page no table uses",
+        FoundIn::DamagedPage => "damaged page",
+        FoundIn::FreelistPage => "freed page",
+        FoundIn::Freeblock | FoundIn::Unallocated => "free space inside a page",
+        FoundIn::BeyondEnd => "after the end of the database",
+        FoundIn::ReplacedPage => "older copy of a page",
+        FoundIn::UncommittedPage => "change that was never finished",
+        FoundIn::WalFrame { .. } => "write-ahead log",
+    }
+}
+
 fn item(id: usize, row: &RecoveredRow, table: &str) -> Item {
     // The first readable text says more about a row than its number.
     let name = row
@@ -157,12 +177,7 @@ fn item(id: usize, row: &RecoveredRow, table: &str) -> Item {
     if row.attribution == Attribution::Inferred {
         notes.push("The table was worked out from the shape of the row.".into());
     }
-    if !row.uncertain_columns.is_empty() {
-        notes.push(format!(
-            "{} of its values are missing or uncertain.",
-            row.uncertain_columns.len()
-        ));
-    }
+    notes.extend(uncertain(row));
     Item {
         id: id.to_string(),
         name,
@@ -182,18 +197,7 @@ fn item(id: usize, row: &RecoveredRow, table: &str) -> Item {
             "partial"
         },
         confidence: confidence_key(row.confidence),
-        method: match row.found_in {
-            FoundIn::BTree => "table",
-            FoundIn::OrphanPage => "page no table uses",
-            FoundIn::DamagedPage => "damaged page",
-            FoundIn::FreelistPage => "freed page",
-            FoundIn::Freeblock | FoundIn::Unallocated => "free space inside a page",
-            FoundIn::BeyondEnd => "after the end of the database",
-            FoundIn::ReplacedPage => "older copy of a page",
-            FoundIn::UncommittedPage => "change that was never finished",
-            FoundIn::WalFrame { .. } => "write-ahead log",
-        }
-        .into(),
+        method: place(row.found_in).into(),
         notes,
         exportable: true,
     }

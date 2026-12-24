@@ -9,6 +9,7 @@ use crate::parsers::{
 use crate::sniff::{HEAD, sniff};
 use crate::sql;
 use crate::stale::private_dir;
+use crate::whatsapp::{self, Whatsapp};
 use plist::Value;
 use rescue_core::{
     Confidence, ExportOutcome, Exporter, FileSource, Integrity, Job, MemorySource, Provenance,
@@ -479,6 +480,24 @@ impl Backup {
         self.parse(domain, "NoteStore.sqlite", job, parse_notes)
     }
 
+    /// Chats of WhatsApp and of WhatsApp Business, if both are there.
+    pub fn whatsapp(&self, job: &Job) -> Result<Whatsapp> {
+        let mut all: Option<Whatsapp> = None;
+        for domain in whatsapp::DOMAINS {
+            let read = |copy: &Path, job: &Job| whatsapp::parse_whatsapp(copy, domain, job);
+            match self.parse(domain, whatsapp::DATABASE, job, read) {
+                Ok(mut found) => {
+                    let all = all.get_or_insert_default();
+                    all.messages.append(&mut found.messages);
+                    all.warnings.append(&mut found.warnings);
+                }
+                Err(BackupError::NotInManifest) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        all.ok_or(BackupError::NotInManifest)
+    }
+
     fn parse<T>(
         &self,
         domain: &str,
@@ -492,7 +511,12 @@ impl Backup {
 
     /// Copies a database to a private folder together with its write-ahead
     /// log, which holds the newest entries and is a separate file in backups.
-    fn stage_database(&self, domain: &str, path: &str, job: &Job) -> Result<(TempDir, PathBuf)> {
+    pub(crate) fn stage_database(
+        &self,
+        domain: &str,
+        path: &str,
+        job: &Job,
+    ) -> Result<(TempDir, PathBuf)> {
         let tmp = private_dir()?;
         let copy = tmp.path().join("copy.db");
         let id = FileId::of(domain, path);

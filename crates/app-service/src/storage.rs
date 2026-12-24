@@ -5,8 +5,8 @@ use crate::{Ctx, ExportSummary, Fault, Item, Outcome, Preview, Result, Session};
 use acquisition_engine::{ImageOptions, Phase};
 use base64::Engine;
 use carving_engine::CarveOptions;
-use device_manager::volumes::{RawVolume, disk_number, list_volumes};
-use filesystem_engine::{list_partitions, scan as scan_filesystem};
+use device_manager::volumes::{DriveKind, RawDisk, RawVolume, disk_number, list_volumes};
+use filesystem_engine::{find_lost_partitions, list_partitions, scan as scan_filesystem};
 use rescue_core::{
     Artifact, Confidence, Content, FileSource, Integrity, Provenance, ScanReport, Source, State,
     Window, check_destination,
@@ -22,6 +22,7 @@ use std::sync::Arc;
 pub enum Target {
     Image { path: PathBuf },
     Volume { root: String },
+    Disk { number: u32 },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -31,6 +32,9 @@ pub struct ScanOptions {
     pub undelete: bool,
     pub carve: bool,
     pub existing: bool,
+    /// Search the space outside the known partitions for lost ones. All their
+    /// files are listed, because none of them can be reached otherwise.
+    pub lost: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -38,7 +42,7 @@ pub struct VolumeView {
     pub root: String,
     pub label: String,
     pub filesystem: String,
-    pub kind: device_manager::volumes::DriveKind,
+    pub kind: DriveKind,
     /// `None` when Windows cannot read the drive. It may still be scanned.
     pub total: Option<u64>,
     pub free: Option<u64>,
@@ -86,6 +90,12 @@ fn open(target: &Target) -> Result<Opened> {
             acquisition: "direct read of the drive",
             volumes: source_volumes(target),
         },
+        Target::Disk { number } => Opened {
+            source: Arc::new(RawDisk::open(*number)?),
+            label: format!("disk {number}"),
+            acquisition: "direct read of the disk",
+            volumes: source_volumes(target),
+        },
     })
 }
 
@@ -99,6 +109,35 @@ pub fn volumes() -> Result<Vec<VolumeView>> {
             kind: v.kind,
             total: v.total,
             free: v.free,
+        })
+        .collect())
+}
+
+#[derive(Debug, Serialize)]
+pub struct DiskView {
+    pub number: u32,
+    pub model: String,
+    pub total: Option<u64>,
+    /// Drive letters on it, such as `E:`.
+    pub letters: Vec<String>,
+}
+
+pub fn disks() -> Result<Vec<DiskView>> {
+    let on: Vec<_> = list_volumes()?
+        .into_iter()
+        .filter_map(|v| Some((disk_number(&v.root)?, v.root)))
+        .collect();
+    Ok(device_manager::volumes::list_disks()?
+        .into_iter()
+        .map(|d| DiskView {
+            number: d.number,
+            model: d.model.unwrap_or_default(),
+            total: d.total,
+            letters: on
+                .iter()
+                .filter(|(n, _)| *n == d.number)
+                .map(|(_, root)| root.trim_end_matches('\\').to_string())
+                .collect(),
         })
         .collect())
 }
@@ -196,6 +235,17 @@ pub fn scan(target: &Target, options: ScanOptions, ctx: &Ctx) -> Result<Outcome>
     // A search by content also finds files that were never deleted. Listing them
     // first is the only way to recognise those.
     let with_existing = options.existing || options.carve;
+    let listed = parts.len();
+    if options.lost && options.partition.is_none() {
+        let job = ctx.stage("Looking for lost partitions", true);
+        parts.extend(find_lost_partitions(whole, &job)?);
+        report.warnings.push(match parts.len() - listed {
+            0 => "No lost partition was found outside the known ones.".into(),
+            1 => "A lost partition was found. All its files are listed.".into(),
+            n => format!("{n} lost partitions were found. All their files are listed."),
+        });
+    }
+    let mut from_lost = 0..0;
     if options.undelete {
         if parts.is_empty() {
             report.warnings.push(
@@ -204,21 +254,29 @@ pub fn scan(target: &Target, options: ScanOptions, ctx: &Ctx) -> Result<Outcome>
                     .into(),
             );
         }
-        for p in &parts {
-            let label = if parts.len() == 1 {
+        for (i, p) in parts.iter().enumerate() {
+            let lost = i >= listed;
+            let label = if lost {
+                format!("{}, lost partition {}", o.label, p.index)
+            } else if parts.len() == 1 {
                 o.label.clone()
             } else {
                 format!("{}, partition {}", o.label, p.index)
             };
             let job = ctx.stage("Reading the file system", true);
             let window = Window::new(whole, p.start, p.len);
-            match scan_filesystem(&window, &label, o.acquisition, with_existing, &job) {
+            match scan_filesystem(&window, &label, o.acquisition, with_existing || lost, &job) {
                 Ok(mut found) => {
                     for a in &mut found.artifacts {
                         shift(a, p.start);
                     }
                     read += 1;
+                    // Lost partitions come last, so their files are in one run.
+                    if !lost {
+                        from_lost.start = report.artifacts.len() + found.artifacts.len();
+                    }
                     report.artifacts.append(&mut found.artifacts);
+                    from_lost.end = report.artifacts.len();
                     report.warnings.append(&mut found.warnings);
                 }
                 Err(rescue_core::Error::Cancelled) => {
@@ -268,9 +326,11 @@ pub fn scan(target: &Target, options: ScanOptions, ctx: &Ctx) -> Result<Outcome>
         }
     }
     if !options.existing {
-        report
-            .artifacts
-            .retain(|a| a.provenance.state != State::Existing);
+        let mut i = 0;
+        report.artifacts.retain(|a| {
+            i += 1;
+            a.provenance.state != State::Existing || from_lost.contains(&(i - 1))
+        });
     }
     Ok(Outcome {
         problems,
@@ -361,6 +421,15 @@ pub fn source_volumes(target: &Target) -> Vec<PathBuf> {
     match target {
         Target::Image { .. } => vec![],
         Target::Volume { root } => vec![root.into()],
+        // A volume that spans disks has no single number. It counts as being on
+        // this one, because it may be.
+        Target::Disk { number } => list_volumes()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|v| v.kind == DriveKind::Fixed || v.kind == DriveKind::Removable)
+            .filter(|v| disk_number(&v.root).is_none_or(|n| n == *number))
+            .map(|v| v.root.into())
+            .collect(),
     }
 }
 

@@ -3,6 +3,7 @@
 pub mod android;
 pub mod backup;
 pub mod database;
+mod deleted;
 pub mod jobs;
 pub mod query;
 pub mod session;

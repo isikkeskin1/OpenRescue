@@ -10,7 +10,10 @@ Updated 2026-12-24. Evidence levels are defined in [docs/TESTING.md](docs/TESTIN
 | Disk imaging with resume | Built | Synthetic faults |
 | Search by content | Built | Synthetic, 15 independent files |
 | FAT, exFAT, NTFS recovery | Built | Synthetic, two Microsoft images for existing files |
+| Search for lost partitions, reading whole disks | Built | Synthetic images. Listing disks ran on one computer; reading one as administrator never did |
 | iPhone and iPad backups | Built | Synthetic, cross-checked with an unrelated tool |
+| WhatsApp chats, deleted messages in backups | Built | Synthetic databases only. Not reviewed independently |
+| Scam and recovery guidance | Built | Links opened on 2026-12-24 |
 | SQLite recovery | Built | Independent |
 | Desktop application | Built | Release build run on generated data: image scan, encrypted backup, database, export, and removal of decrypted copies on closing |
 | Command line | Built | Tests |
@@ -27,8 +30,7 @@ Updated 2026-12-24. Evidence levels are defined in [docs/TESTING.md](docs/TESTIN
 
 ## Not built
 
-- Search for lost partitions in the application (the engine has it)
-- WhatsApp, Photos library and Android backup parsers
+- Photos library and Android backup parsers
 - Creating or restoring iPhone backups, and talking to iPhones directly
 - Repair guidance beyond the plans on the start page
 - Other languages, macOS and Linux applications, automatic updates

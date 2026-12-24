@@ -39,6 +39,17 @@ describe("shell", () => {
     button("Open drives and images").click();
     await see("Stop using the drive");
   });
+  it("warns about scams, from the start page and from every plan", async () => {
+    button("Before you pay anyoneWhat recovery websites cannot really do, and how to spot a scam").click();
+    await see("Signs of a scam");
+    expect($(".paying")).toBeNull();
+    $(".nav-home")!.click();
+    $(".situation")!.click();
+    await see("Do this first");
+    expect(document.body.textContent).not.toContain("Signs of a scam");
+    $(".paying")!.click();
+    await see("Signs of a scam");
+  });
   it("falls back to English for missing translations", () => {
     addLocale("xx", { Start: "Begin {n}" });
     setLocale("xx");
@@ -60,6 +71,29 @@ describe("storage", () => {
     await see("Windows (C:)");
     $('[aria-label="Choose Windows (C:)"]')!.click();
     await see("Run as administrator");
+  });
+  it("looks for lost partitions on whole disks only", async () => {
+    const spy = vi.spyOn(api, "scan");
+    $(".nav-storage")!.click();
+    await see("Example USB Disk");
+    $('[aria-label="Choose CAMERA (E:)"]')!.click();
+    await see("How to look");
+    expect($("#m-lost")).toBeNull();
+    $(".nav-storage")!.click();
+    await see("Example USB Disk");
+    $('[aria-label="Choose disk 1, Example USB Disk"]')!.click();
+    await see("Look for lost partitions");
+    const box = $<HTMLInputElement>("#m-lost")!;
+    box.checked = true;
+    const [everything, first] = document.querySelectorAll<HTMLInputElement>('input[name="part"]');
+    first!.checked = true;
+    first!.dispatchEvent(new Event("change"));
+    expect(box.disabled).toBe(true);
+    everything!.checked = true;
+    everything!.dispatchEvent(new Event("change"));
+    button("Start scan").click();
+    await see("5,000 items");
+    expect(spy).toHaveBeenCalledWith({ kind: "disk", number: 1 }, null, true, false, false, true);
   });
   it("will not scan with no method chosen", async () => {
     $(".nav-storage")!.click();
